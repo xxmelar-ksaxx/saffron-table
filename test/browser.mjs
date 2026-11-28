@@ -38,6 +38,7 @@ async function checkWidth(page, screen) {
 
 async function snapshot(page, name) {
   await checkWidth(page, name);
+  await expect(page.locator('#toast.visible')).toHaveCount(0, {timeout: 5000});
   await expect
     .poll(
       () =>
@@ -70,7 +71,76 @@ async function signIn(page, name, email) {
   await expect(
     page.locator('.chat-log .hello, .chat-log .message').first(),
   ).toBeVisible();
-  await expect(page.locator('.recommend-grid img').first()).toBeVisible();
+  await expect(page.locator('#chat-form')).toBeVisible();
+}
+
+async function checkOpening(page) {
+  const log = page.locator('#chat-log');
+  await expect(log.locator('.hello')).toBeVisible();
+  const starter = log.locator('.starter-picks');
+  await expect(starter).toContainText('Picked for you');
+  await expect(starter.locator('.chat-dish img').first()).toBeVisible();
+  await expect(starter.locator('.chat-dish .chat-price').first()).toContainText(
+    '$',
+  );
+  await expect(page.locator('#recommendations')).toHaveCount(0);
+  assert.equal(
+    await log.evaluate((el) => el.scrollTop),
+    0,
+    'Welcome begins at the top',
+  );
+  await checkComposer(page);
+  return starter;
+}
+
+async function checkComposer(page) {
+  const visible = await page.locator('#chat-form').evaluate((form) => {
+    const rect = form.getBoundingClientRect();
+    return rect.top >= 0 && rect.bottom <= window.innerHeight + 1;
+  });
+  assert.ok(visible, 'Composer should be accessible within the viewport');
+}
+
+async function sendTurn(page, text) {
+  const response = page.waitForResponse(
+    (r) =>
+      new URL(r.url()).pathname === '/api/chat' &&
+      r.request().method() === 'POST',
+  );
+  await page.getByLabel('Message your table assistant').fill(text);
+  await page.getByRole('button', {name: 'Send message'}).click();
+  const result = await response;
+  assert.equal(result.status(), 200);
+  const answer = await result.json();
+  const turn = page.locator('#chat-log .message.theirs').last();
+  await expect(turn.locator('.message-text')).toHaveText(answer.reply);
+  await expect(page.locator('#chat-log .starter-picks')).toHaveCount(0);
+  await checkComposer(page);
+  return {answer, turn};
+}
+
+async function checkReplyCards(turn, answer, menu) {
+  assert.ok(answer.dishIds.length, 'Expected a menu recommendation');
+  const cards = turn.locator('.chat-dish');
+  await expect(cards).toHaveCount(answer.dishIds.length);
+  for (const id of answer.dishIds) {
+    const dish = menu.find((item) => item.id === id);
+    assert.ok(dish, 'Dish is in the restaurant catalog');
+    const card = cards.filter({
+      has: turn.page().locator('[data-add="' + id + '"]'),
+    });
+    await expect(card).toContainText(dish.name);
+    await expect(card.locator('.chat-price')).toContainText('$' + dish.price);
+    await expect(card.locator('img')).toHaveAttribute('src', /-1\.webp/);
+  }
+  return cards.first();
+}
+
+async function startNewChat(page) {
+  await page.locator('[data-action="new-chat"]').click();
+  await page.locator('[data-action="new-chat-confirm"]').click();
+  await expect(page.locator('#chat-log .message.theirs')).toHaveCount(0);
+  return checkOpening(page);
 }
 
 async function openMenu(page) {
@@ -112,16 +182,55 @@ try {
   await expect(
     page.getByRole('button', {name: 'Admin', exact: true}),
   ).toHaveCount(0);
+  const {menu} = await (await page.request.get(app.url + '/api/menu')).json();
+  await page.getByLabel('Day', {exact: true}).selectOption('Saturday');
+  await page.getByLabel('Time', {exact: true}).selectOption('breakfast');
+  const starter = await checkOpening(page);
+  await expect(starter.locator('[data-add="shakshuka"]')).toBeVisible();
+  await snapshot(page, 'desktop-opening');
+
+  const greeting = await sendTurn(page, 'hi there');
+  assert.match(greeting.answer.reply, /Saturday/i);
+  assert.match(greeting.answer.reply, /breakfast/i);
+  assert.match(greeting.answer.reply, /\?/);
+  await snapshot(page, 'desktop-greeting');
+
+  const breakfast = await sendTurn(
+    page,
+    'What would you recommend for breakfast under $15?',
+  );
+  await checkReplyCards(breakfast.turn, breakfast.answer, menu);
+  for (const id of breakfast.answer.dishIds)
+    assert.ok(menu.find((dish) => dish.id === id).price < 15);
   await page.getByLabel('Day', {exact: true}).selectOption('Friday');
   await page.getByLabel('Time', {exact: true}).selectOption('dinner');
-  await page
-    .getByLabel('Message your table assistant')
-    .fill('I love grilled dishes. What would you suggest for Friday dinner?');
-  await page.getByRole('button', {name: 'Send message'}).click();
-  await expect(
-    page.locator('.message.theirs .message-text').last(),
-  ).not.toBeEmpty();
+  await expect(page.locator('#chat-log .starter-picks')).toHaveCount(0);
+  await expect(breakfast.turn).toContainText('Saturday');
+  const dinner = await sendTurn(
+    page,
+    'I love grilled dishes. What would you suggest for Friday dinner?',
+  );
+  const dishCard = await checkReplyCards(dinner.turn, dinner.answer, menu);
+  const chosenDish = menu.find((dish) => dish.id === dinner.answer.dishIds[0]);
+  const chosenPrice = new Intl.NumberFormat('en-US', {
+    style: 'currency',
+    currency: 'USD',
+  }).format(chosenDish.price);
   await snapshot(page, 'desktop-table');
+  await dishCard.locator('[data-dish]').first().click();
+  await expect(page.locator('dialog')).toContainText(chosenDish.name);
+  await page.keyboard.press('Escape');
+  await expect(page.getByRole('dialog')).toHaveCount(0);
+  await dishCard.locator('[data-add]').click();
+  const secondDish = menu.find((dish) => dish.id === dinner.answer.dishIds[1]);
+  const details = await sendTurn(
+    page,
+    'Which ingredients are in the second one?',
+  );
+  assert.ok(details.answer.reply.includes(secondDish.name));
+  assert.ok(details.answer.reply.includes(secondDish.ingredients[0]));
+  const thanks = await sendTurn(page, 'Thank you!');
+  await expect(thanks.turn.locator('.chat-dish')).toHaveCount(0);
   await openMenu(page);
   const filters = page.locator('[data-category]');
   assert.ok((await filters.count()) >= 9);
@@ -140,7 +249,6 @@ try {
   await snapshot(page, 'desktop-gallery');
   await page.keyboard.press('Escape');
   await expect(page.getByRole('dialog')).toHaveCount(0);
-  await page.locator('[data-add="lamb-chops"]').click();
   await page.getByRole('button', {name: 'Order bag, 1 items'}).click();
   await snapshot(page, 'desktop-checkout');
   await page.getByRole('button', {name: 'Confirm demo order'}).click();
@@ -148,14 +256,14 @@ try {
   await page.getByRole('button', {name: 'View order history'}).click();
   await expect(page.locator('.order-record')).toHaveCount(1);
   await expect(page.locator('.order-record')).toContainText('Friday');
-  await expect(page.locator('.order-record')).toContainText('$32.00');
+  await expect(page.locator('.order-record')).toContainText(chosenPrice);
   await snapshot(page, 'desktop-history');
   await page.getByRole('button', {name: 'Account for River'}).click();
   await page.getByRole('button', {name: 'Sign out'}).click();
   await signIn(page, 'Kitchen', 'admin@email.com');
   await page.getByRole('button', {name: 'Admin', exact: true}).click();
   await expect(page.getByText('1 sold', {exact: true})).toBeVisible();
-  await expect(page.locator('.stats')).toContainText('$32.00');
+  await expect(page.locator('.stats')).toContainText(chosenPrice);
   await snapshot(page, 'desktop-admin');
   await desktop.close();
 
@@ -168,7 +276,39 @@ try {
     const phone = await visit(mobile);
     await snapshot(phone, `mobile-${width}-welcome`);
     await signIn(phone, 'River', 'river@example.test');
+    await expect(
+      phone.locator('#chat-log .message.theirs').last(),
+    ).toBeVisible();
+    await startNewChat(phone);
+    await phone.getByLabel('Day', {exact: true}).selectOption('Saturday');
+    await phone.getByLabel('Time', {exact: true}).selectOption('breakfast');
+    const morningPicks = await checkOpening(phone);
+    const startingIds = await morningPicks
+      .locator('.chat-dish')
+      .evaluateAll((cards) => cards.map((card) => card.dataset.suggestedId));
+    assert.ok(
+      startingIds.every((id) =>
+        menu.find((dish) => dish.id === id).slots.includes('breakfast'),
+      ),
+    );
+    await snapshot(phone, `mobile-${width}-opening`);
+    const morning = await sendTurn(phone, 'hi there');
+    assert.match(morning.answer.reply, /Saturday/i);
+    assert.match(morning.answer.reply, /breakfast/i);
+    const picks = await sendTurn(
+      phone,
+      'Which dishes would you recommend now?',
+    );
+    const firstCard = await checkReplyCards(picks.turn, picks.answer, menu);
+    assert.ok(
+      picks.answer.dishIds.every((id) =>
+        menu.find((dish) => dish.id === id).slots.includes('breakfast'),
+      ),
+    );
     await snapshot(phone, `mobile-${width}-table`);
+    await firstCard.locator('[data-dish]').first().click();
+    await expect(phone.getByRole('dialog')).toBeVisible();
+    await phone.getByRole('button', {name: 'Close', exact: true}).click();
     await openMenu(phone);
     await snapshot(phone, `mobile-${width}-menu`);
     await phone.locator('.dish-image').first().click();
@@ -186,7 +326,7 @@ try {
     await snapshot(phone, `mobile-${width}-gallery`);
     await phone.getByRole('button', {name: 'Close', exact: true}).click();
     await phone.getByRole('button', {name: 'History', exact: true}).click();
-    await expect(phone.locator('.order-record')).toContainText('$32.00');
+    await expect(phone.locator('.order-record')).toContainText(chosenPrice);
     await snapshot(phone, `mobile-${width}-history`);
     await mobile.close();
   }

@@ -31,8 +31,8 @@ The server reads an existing `.env` in either this directory or its parent. Proc
 
 ## Try the demo
 
-1. Enter a name and email. This demo uses the normalized email as the guest ID. Returning with that address restores the guest’s preferences and orders. The app sends no email and collects no payment details.
-2. Choose **Tuesday** and **11 AM – 3 PM**. Say “I usually want vegetarian food for lunch.” Open a fresh chat and ask for a lunch recommendation. Inspect the dishes, prices and the explanation for each pick.
+1. Enter a name and email. This demo uses the normalized email as the guest ID. Returning with that address restores the guest’s preferences and orders. My Table opens to a conversation with a few dishes to explore. Each photo opens a gallery, and each card shows the price and an add-to-bag control.
+2. Choose **Saturday** and **6 AM – 11 AM**, then say “Hi there.” The assistant greets you for Saturday breakfast. Ask for a vegetarian breakfast under $15, then ask “What’s in the first one?” to follow up on a specific card. To try long-term memory, say “I usually want vegetarian food for lunch,” start a new chat, and switch to the lunch time range.
 3. Explore **Friday**, **6 PM – 10 PM**. Say “I like to treat myself on Friday evenings.” Then try “Keep it under $15 tonight.” The current limit takes precedence. Confirm an order, and open History to see the selected day, time, prices and total.
 4. Confirm a couple of orders in the same time range. Change the day and time, then return to that range to inspect the usual spend. Only confirmed selections count as order evidence. A visit can simulate any weekday or time without changing the device clock.
 5. Sign out and enter a different email to see an independent history. For aggregate counts, enter **admin@email.com** with any display name and open **Admin**.

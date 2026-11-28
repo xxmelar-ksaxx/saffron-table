@@ -89,6 +89,19 @@ if (process.env.RUN_API_INTEGRATION === '1')
       details.reply.includes(first.name) &&
         details.reply.includes(first.ingredients[0]),
     );
+    // The thread still shows the original dish when the diner changes the time
+    // picker. "The first one" refers to those cards, not a freshly ranked list.
+    const followup = await a('chat', {
+      context: other,
+      displayedDishIds: details.dishIds,
+      text: 'How much is the first one?',
+    });
+    assert.equal(followup.status, 200);
+    assert.ok(followup.reply.includes(first.name));
+    assert.ok(followup.reply.includes('$' + first.price));
+    const saved = (await a('chat')).messages.at(-1);
+    assert.deepEqual(saved.dishIds, followup.dishIds);
+    assert.deepEqual(saved.context, other);
     await a('chat/new', {});
     const payload = {
       context,

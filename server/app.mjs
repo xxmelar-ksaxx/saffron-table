@@ -1,7 +1,14 @@
 import express from 'express';
 import {createHmac, randomBytes} from 'node:crypto';
 import {fileURLToPath} from 'node:url';
-import {catalog, publicMenu, slots, days, validContext} from './menu.mjs';
+import {
+  catalog,
+  dishMap,
+  publicMenu,
+  slots,
+  days,
+  validContext,
+} from './menu.mjs';
 import {confirmedTreat, converse, recommend} from './engine.mjs';
 import {orderDraft, orderView, sameDraft, HttpError} from './orders.mjs';
 
@@ -235,12 +242,29 @@ export async function createApp({db, config}) {
       }
     }
     const input = memoryInput(user, history, context);
-    if (!lastMessages.length) {
-      // Guests can refer to the recommendation cards before sending their first message.
+    // A diner can refer to opening picks or to cards still visible from an
+    // earlier time selection. Preserve their display order without replaying
+    // the old meal's conversation or temporary restrictions.
+    const displayed = req.body.displayedDishIds;
+    const cardIds = Array.isArray(displayed)
+      ? [...new Set(displayed.slice(0, 3).filter((id) => dishMap.has(id)))]
+      : !messages.length
+        ? recommend(input).dishIds
+        : [];
+    const priorCards =
+      lastMessages
+        .slice(-5)
+        .findLast((m) => m.role === 'assistant' && m.dishIds?.length)
+        ?.dishIds || [];
+    if (
+      cardIds.length &&
+      (cardIds.length !== priorCards.length ||
+        cardIds.some((id, i) => id !== priorCards[i]))
+    ) {
       lastMessages.push({
         role: 'assistant',
-        text: 'The following dishes are displayed on the table in this order.',
-        dishIds: recommend(input).dishIds,
+        text: 'The most recent dish cards displayed in this chat are listed in their on-screen order.',
+        dishIds: cardIds,
       });
     }
     const result = await converse({

@@ -339,3 +339,161 @@ test('service week rolls over at Monday midnight in the restaurant time zone', (
   assert.equal(serviceWeek('2026-11-29T20:59:59Z'), '2026-11-23');
   assert.equal(serviceWeek('2026-11-29T21:00:00Z'), '2026-11-30');
 });
+
+test('a casual hello invites the diner to choose for the selected day and meal', async () => {
+  for (const [slot, label] of [
+    ['breakfast', 'breakfast'],
+    ['lunch', 'lunch'],
+    ['afternoon', 'afternoon snack'],
+    ['dinner', 'dinner'],
+    ['late', 'late-night bite'],
+  ]) {
+    const r = await talk('Hi there!', { context: { day: 'Saturday', slot } });
+    assert.ok(r.reply.includes('Saturday ' + label));
+    assert.match(r.reply, /\?$/);
+    assert.ok(r.dishIds.length > 0 && r.dishIds.length <= 2);
+    assert.ok(r.dishIds.every((id) => dishMap.get(id).slots.includes(slot)));
+    assert.deepEqual(r.preferences.rules, []);
+    assert.deepEqual(r.constraints.rules, []);
+  }
+});
+test('greetings keep saved restrictions and current budgets, even if no daypart cards fit', async () => {
+  const input = {
+    context: { day: 'Saturday', slot: 'breakfast' },
+    constraints: { rules: [{ field: 'budget', value: 3 }] },
+  };
+  const r = await talk('hello again', input);
+  assert.match(r.reply, /Saturday breakfast\?/);
+  assert.deepEqual(r.dishIds, []);
+  assert.deepEqual(r.reasons, {});
+  const withRequest = await talk('Hey there! What do you have for under $13?', {
+    context: input.context,
+  });
+  assert.ok(
+    withRequest.dishIds.length &&
+      withRequest.dishIds.every((id) => dishMap.get(id).price < 13),
+  );
+  assert.doesNotMatch(withRequest.reply, /What sounds good/);
+});
+test('social acknowledgements, memory-only and unrelated questions have no dish cards', async () => {
+  for (const text of [
+    'Thanks!',
+    'What do you remember about me?',
+    'What is the weather in Paris?',
+  ]) {
+    const r = await talk(text);
+    assert.ok(r.reply.length);
+    assert.deepEqual(r.dishIds, []);
+    assert.deepEqual(r.reasons, {});
+  }
+});
+test('alternatives skip already visible cards and preserve the current constraints', async () => {
+  const first = await talk('Under $16, please.');
+  const more = await talk('Do you have any other options?', {
+    constraints: first.constraints,
+    messages: [
+      { role: 'assistant', dishIds: first.dishIds, text: first.reply },
+    ],
+  });
+  assert.ok(more.dishIds.length);
+  assert.ok(
+    more.dishIds.every(
+      (id) => !first.dishIds.includes(id) && dishMap.get(id).price < 16,
+    ),
+  );
+});
+test('ambiguous follow-ups clarify and plural comparisons refer to the displayed cards', async () => {
+  const messages = [
+    { role: 'assistant', dishIds: ['shakshuka', 'labneh-toast'] },
+  ];
+  const vague = await talk('How spicy is it?', { messages });
+  assert.match(vague.reply, /Which dish/i);
+  assert.deepEqual(vague.dishIds, []);
+  const pair = await talk('Compare these for me', { messages });
+  assert.deepEqual(new Set(pair.dishIds), new Set(messages[0].dishIds));
+  const single = await talk('How spicy is it?', {
+    messages: [{ role: 'assistant', dishIds: ['shakshuka'] }],
+  });
+  assert.match(single.reply, /Skillet Shakshuka.*1 out of 3/);
+});
+test('the model can phrase a greeting but cannot insert a fabricated price or dish', async (t) => {
+  let invitation = 'What are you craving for {occasion}?';
+  t.mock.method(
+    globalThis,
+    'fetch',
+    async () =>
+      new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  intent: 'greeting',
+                  invitation,
+                  actions: [],
+                  focus: [],
+                }),
+              },
+            },
+          ],
+        }),
+      ),
+  );
+  const settings = {
+    apiKey: 'test',
+    context: { day: 'Sunday', slot: 'dinner' },
+  };
+  assert.match(
+    (await talk('Hi there!', settings)).reply,
+    /What are you craving for Sunday dinner\?/,
+  );
+  invitation = 'Would you like free steak for {occasion}?';
+  const unsafe = await talk('Hi there!', settings);
+  assert.match(unsafe.reply, /Sunday dinner\?/);
+  assert.doesNotMatch(unsafe.reply, /steak|free/i);
+});
+
+test('returning grilled-food fans get breakfast starters and breakfast replies on Saturday morning', async () => {
+  const { preferences } = await talk('I love grilled dishes');
+  const input = {
+    menu,
+    preferences,
+    orders: [makeOrder('shish-tawook', friday)],
+    context: { day: 'Saturday', slot: 'breakfast' },
+  };
+  for (const r of [
+    recommend(input),
+    await talk('Which dishes would you recommend now?', input),
+  ]) {
+    assert.ok(r.dishIds.length);
+    assert.ok(
+      r.dishIds.every((id) => dishMap.get(id).slots.includes('breakfast')),
+    );
+  }
+});
+test('an explicit off-time craving gets an accurately identified wider-menu option', async () => {
+  const context = { day: 'Saturday', slot: 'breakfast' };
+  const r = await talk('I want salmon.', { context });
+  assert.ok(
+    r.dishIds.length &&
+      r.dishIds.every((id) => dishMap.get(id).ingredients.includes('salmon')),
+  );
+  assert.match(r.reply, /wider menu/i);
+  assert.match(r.reply, /couldn’t find a match among the breakfast dishes/i);
+  assert.doesNotMatch(r.reply, /For Saturday breakfast, I’d go with/);
+  const specific = await talk('What is the price of Rosemary Lamb Chops?', {
+    context,
+  });
+  assert.deepEqual(specific.dishIds, ['lamb-chops']);
+  assert.match(specific.reply, /\$32/);
+});
+
+test('a price follow-up acknowledges both the requested ceiling and the verified first-pick price', async () => {
+  const r = await talk('Keep it under $15 for now.', {
+    context: { day: 'Saturday', slot: 'breakfast' },
+  });
+  const dish = dishMap.get(r.dishIds[0]);
+  assert.ok(dish.price < 15);
+  assert.ok(r.reply.includes(dish.name + ' is $' + dish.price));
+  assert.match(r.reply, /under your \$15 limit/);
+});

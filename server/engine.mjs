@@ -443,9 +443,11 @@ function rank(input, options = {}) {
   const budgetTarget = last(effective, 'usualBudget')?.value ?? range?.median;
   const spice = last(effective, 'spice')?.value;
   const likes = valueRules(effective, 'like');
+  const wanted = valueRules(effective, 'want');
   const starters = starterPicks[ctx.slot] || [];
   const ranked = [];
   for (const dish of menu) {
+    if (options.exclude?.has(dish.id)) continue;
     if (
       hasWeeklyRule &&
       paidTreat?.dishId === dish.id &&
@@ -458,7 +460,7 @@ function rank(input, options = {}) {
     let score = dish.slots.includes(ctx.slot) ? 5 : 0;
     const starter = starters.indexOf(dish.id);
     if (starter >= 0) score += (3 - starter) * 0.45;
-    const reasons = [];
+    const reasons = wanted.map((rule) => tasteReason(dish, rule.value));
     const ingredients = list(dish.ingredients.slice(0, 2));
     for (const l of likes)
       if (termMatches(dish, l.value)) {
@@ -511,17 +513,28 @@ function rank(input, options = {}) {
     if (!reasons.length)
       reasons.push(
         dish.slots.includes(ctx.slot)
-          ? capitalize(ingredients) + ' make this a pick for ' + slot + '.'
+          ? 'From our ' +
+              mealConversation[ctx.slot].occasion +
+              ' menu, with ' +
+              ingredients +
+              '.'
           : 'Made with ' + ingredients + '.',
       );
     ranked.push({ dish, score, reason: reasons[0] });
   }
-  ranked.sort((a, b) =>
+  // Soft tastes and order history rank the appropriate daypart first. An explicit
+  // dish reference spans the whole menu, as can a craving with no in-slot match.
+  const contextual = ranked.filter((item) =>
+    item.dish.slots.includes(ctx.slot),
+  );
+  const candidates =
+    contextual.length && !options.focus?.length ? contextual : ranked;
+  candidates.sort((a, b) =>
     options.topic === 'cheapest'
       ? a.dish.price - b.dish.price || b.score - a.score
       : b.score - a.score,
   );
-  const selected = ranked.slice(0, 3);
+  const selected = candidates.slice(0, 3);
   let treatOffer = null;
   if (
     treat &&
@@ -529,9 +542,6 @@ function rank(input, options = {}) {
     !options.focus?.length &&
     selected.length >= 2
   ) {
-    const contextual = ranked.filter((item) =>
-      item.dish.slots.includes(ctx.slot),
-    );
     // The reference price stays stable when a one-order cap narrows the candidates.
     const prices = menu
       .filter((dish) => dish.slots.includes(ctx.slot))
@@ -541,12 +551,14 @@ function rank(input, options = {}) {
       budgetTarget ||
       (prices.length ? percentile(prices, 0.5) : selected[0].dish.price);
     const premiumThreshold = usual * 1.2;
-    const everyday = ranked.find((item) => item.dish.price < premiumThreshold);
+    const everyday = candidates.find(
+      (item) => item.dish.price < premiumThreshold,
+    );
     const special = contextual
       .filter((item) => item.dish.price >= premiumThreshold)
       .sort((a, b) => b.dish.price - a.dish.price || b.score - a.score)[0];
     if (special && everyday) {
-      const extra = ranked.find(
+      const extra = candidates.find(
         (item) => item !== special && item !== everyday,
       );
       const reason =
@@ -619,6 +631,13 @@ function detail(d, topic) {
       return lead + ' — ' + d.description;
   }
 }
+const mealConversation = {
+  breakfast: { hello: 'Good morning!', occasion: 'breakfast' },
+  lunch: { hello: 'Hi there!', occasion: 'lunch' },
+  afternoon: { hello: 'Good afternoon!', occasion: 'afternoon snack' },
+  dinner: { hello: 'Good evening!', occasion: 'dinner' },
+  late: { hello: 'Hi there!', occasion: 'late-night bite' },
+};
 export async function converse(input) {
   const {
     menu,
@@ -640,6 +659,16 @@ export async function converse(input) {
     constraints,
   });
   const state = updateRules(preferences, constraints, plan.actions);
+  const daypart = mealConversation[context.slot] ?? mealConversation.lunch;
+  const occasion = [context.day, daypart.occasion].filter(Boolean).join(' ');
+  const exclude =
+    plan.intent === 'alternatives'
+      ? new Set(
+          messages
+            .filter((m) => m.role === 'assistant')
+            .flatMap((m) => m.dishIds ?? []),
+        )
+      : null;
   const info = rank(
     {
       menu,
@@ -649,69 +678,158 @@ export async function converse(input) {
       consumedTreat: input.consumedTreat,
       ...state,
     },
-    { focus: plan.focus, topic: plan.topic },
+    { focus: plan.focus, topic: plan.topic, exclude },
   );
-  const picks = info.dishIds.map((id) => menu.find((d) => d.id === id));
+  let picks = info.dishIds.map((id) => menu.find((d) => d.id === id));
   const changes = plan.actions.filter((a) => a.scope === 'saved');
   let reply;
-  if (plan.intent === 'memory') {
+  if (plan.intent === 'greeting') {
+    // Give the diner space to answer. Two appropriate examples are enough for a hello.
+    picks = picks
+      .filter((dish) => dish.slots.includes(context.slot))
+      .slice(0, 2);
+    const question = (
+      plan.invitation || 'What sounds good for {occasion}?'
+    ).replace('{occasion}', occasion);
+    reply = daypart.hello + ' ' + question;
+  } else if (plan.intent === 'thanks') {
+    picks = [];
+    reply = /\b(?:bye|goodbye|see you)\b/i.test(text)
+      ? 'Take care!'
+      : 'You’re welcome!';
+  } else if (plan.intent === 'memory') {
+    picks = [];
     reply = info.insights.length
       ? info.insights.join(' ')
-      : 'I’m still getting to know you. Tell me a preference, or confirm a few orders and I’ll learn your usual price range for this time.';
-  } else if (['details', 'compare'].includes(plan.intent)) {
+      : 'I’m still getting to know you. Is there anything you usually like for ' +
+        occasion +
+        '?';
+  } else if (['details', 'compare', 'explain'].includes(plan.intent)) {
     const referenced = plan.focus
       .map((id) => menu.find((d) => d.id === id))
       .filter(Boolean);
-    reply = referenced.length
-      ? referenced.map((d) => detail(d, plan.topic)).join(' ')
-      : 'Which menu dishes would you like me to look at? You can use their names or refer to a previous pick.';
-    if (referenced.length && !picks.length)
-      reply +=
-        ' These dishes don’t fit the preferences or limits for this order.';
+    if (
+      !referenced.length ||
+      (plan.intent === 'compare' && referenced.length < 2)
+    ) {
+      picks = [];
+      reply =
+        plan.intent === 'compare'
+          ? 'Which dishes would you like me to compare?'
+          : 'Which dish caught your eye? You can give me its name or say “the first one.”';
+    } else if (plan.intent === 'explain') {
+      reply = picks.length
+        ? picks
+            .map((dish) => dish.name + ': ' + info.reasons[dish.id])
+            .join(' ')
+        : 'Those dishes don’t match the preferences for this order. Would you like me to find a different option?';
+    } else {
+      reply = referenced.map((d) => detail(d, plan.topic)).join(' ');
+      const excluded = referenced.filter(
+        (dish) => !info.dishIds.includes(dish.id),
+      );
+      if (excluded.length)
+        reply +=
+          ' ' +
+          list(excluded.map((d) => d.name)) +
+          (excluded.length === 1 ? ' doesn’t' : ' don’t') +
+          ' fit the preferences or limits for this order.';
+    }
   } else if (plan.intent === 'other') {
+    picks = [];
     reply =
-      'I can help you explore the menu, compare ingredients and prices, or remember what you enjoy. What are you in the mood for?';
+      'I’m here to help with the menu. What would you like to find for ' +
+      occasion +
+      '?';
   } else if (!picks.length) {
-    reply =
-      'I couldn’t find a dish on this menu that fits all your current requests. Would you like to change the budget or try a different ingredient?';
+    reply = exclude?.size
+      ? 'I’ve shown you the options that fit. Would you like to compare any of them?'
+      : 'I couldn’t find a dish that fits all your requests. Is there a different dish or price range you’d like me to check?';
   } else {
     const first = picks[0];
-    const occasion = [context.day, slotLabel[context.slot]]
-      .filter(Boolean)
-      .join(' ');
-    reply =
-      (plan.intent === 'greeting' ? 'Welcome! ' : '') +
-      'I’d pick ' +
-      first.name +
-      ' (' +
-      money(first.price) +
-      ')' +
-      (occasion ? ' for ' + occasion : '') +
-      '.';
+    const { effective } = contextualRules(
+      state.preferences,
+      state.constraints,
+      context,
+    );
+    const cap = last(effective, 'budget');
+    const diet = last(effective, 'diet');
+    if (!first.slots.includes(context.slot)) {
+      reply =
+        'From the wider menu, ' +
+        first.name +
+        ' is ' +
+        money(first.price) +
+        '. ' +
+        'We usually suggest it for ' +
+        list(first.slots.map((slot) => mealConversation[slot].occasion)) +
+        '. ' +
+        first.description;
+      if (!plan.focus.length && plan.intent !== 'alternatives')
+        reply =
+          'I couldn’t find a match among the ' +
+          daypart.occasion +
+          ' dishes. ' +
+          reply;
+    } else if (plan.topic === 'cheapest') {
+      reply =
+        'The lowest-priced match is ' +
+        first.name +
+        ' at ' +
+        money(first.price) +
+        '.';
+    } else if (cap) {
+      reply =
+        first.name +
+        ' is ' +
+        money(first.price) +
+        (cap.exclusive ? ', under your ' : ', within your ') +
+        money(cap.value) +
+        ' limit for ' +
+        occasion +
+        '. ' +
+        (diet ? 'It fits your ' + diet.value + ' request.' : first.description);
+    } else if (plan.intent === 'alternatives') {
+      reply = 'How about ' + first.name + '? ' + first.description;
+    } else if (diet) {
+      reply =
+        'For a ' +
+        diet.value +
+        ' option, I’d try ' +
+        first.name +
+        '. ' +
+        first.description;
+    } else if (
+      effective.some((rule) =>
+        ['like', 'want', 'spice', 'avoid', 'allergen'].includes(rule.field),
+      )
+    ) {
+      reply =
+        'I’d suggest ' +
+        first.name +
+        ' at ' +
+        money(first.price) +
+        '. ' +
+        info.reasons[first.id];
+    } else {
+      reply =
+        'For ' +
+        occasion +
+        ', I’d go with ' +
+        first.name +
+        '. ' +
+        first.description;
+    }
     const featured = picks.find((d) =>
       info.reasons[d.id]?.includes('higher-priced option'),
     );
-    if (featured)
+    if (featured && featured.id !== first.id)
       reply +=
         ' If you feel like a treat, ' +
         featured.name +
         ' is ' +
         money(featured.price) +
         '.';
-    else if (picks.length > 1)
-      reply +=
-        ' ' +
-        picks[1].name +
-        ' (' +
-        money(picks[1].price) +
-        ') is another option.';
-    if (
-      !orders.length &&
-      !state.preferences.rules.length &&
-      !state.constraints.rules.length &&
-      !messages.length
-    )
-      reply += ' What flavors or budget should I keep in mind?';
   }
   if (changes.length && plan.intent !== 'memory') {
     const updated = changes
@@ -723,5 +841,16 @@ export async function converse(input) {
       : 'I’ve updated your saved preferences. ';
     reply = ack + reply;
   }
-  return { ...info, ...state, reply, provider: plan.provider };
+  const dishIds = picks.map((dish) => dish.id);
+  return {
+    ...info,
+    ...state,
+    reply,
+    provider: plan.provider,
+    dishIds,
+    reasons: Object.fromEntries(dishIds.map((id) => [id, info.reasons[id]])),
+    treatOffer: dishIds.includes(info.treatOffer?.dishId)
+      ? info.treatOffer
+      : null,
+  };
 }

@@ -1,4 +1,5 @@
 import './styles.css';
+import './chat.css';
 import { icon } from './icons.js';
 
 const app = document.querySelector('#app');
@@ -224,63 +225,100 @@ function contexts() {
     store.ctx.day,
   )}${select('clock', 'Time', 'slot', store.slots, store.ctx.slot)}</div>`;
 }
-function card(d, index = 0, reason = '') {
+function card(d, index = 0) {
   return `<article class="dish-card" style="--entry:${Math.min(index, 5)}"><button type="button" class="dish-image" data-dish="${escape(d.id)}" aria-label="View ${escape(d.name)} and photos">${art(d, 0, index > 2)}<span class="expand-hint">${icon('expand', 16)}</span></button>
   <div class="dish-info"><div class="dish-category">${escape(d.category)}</div><button class="dish-title bare" data-dish="${escape(d.id)}">${escape(d.name)}</button>
-  <p>${escape(d.description || (d.ingredients || []).slice(0, 4).join(', '))}</p>${reason ? `<button type="button" class="why-link" data-dish="${escape(d.id)}" aria-label="Why was ${escape(d.name)} picked?">${icon('memory', 13)} Why this pick?</button>` : ''}<div class="dish-bottom"><strong>${price(d.price)}</strong><button type="button" class="add-button" data-add="${escape(d.id)}" aria-label="Add ${escape(d.name)} to your bag">${icon('plus', 16)}<span>Add</span></button></div></div></article>`;
+  <p>${escape(d.description || (d.ingredients || []).slice(0, 4).join(', '))}</p><div class="dish-bottom"><strong>${price(d.price)}</strong><button type="button" class="add-button" data-add="${escape(d.id)}" aria-label="Add ${escape(d.name)} to your bag">${icon('plus', 16)}<span>Add</span></button></div></div></article>`;
 }
-const prompts = [
-  'What do you recommend?',
-  'Something under $20',
-  'A vegetarian option',
-];
+const occasions = {
+  breakfast: ['Good morning', 'breakfast'],
+  lunch: ['Hello', 'lunch'],
+  afternoon: ['Good afternoon', 'an afternoon bite'],
+  dinner: ['Good evening', 'dinner'],
+  late: ['Hello', 'a late-night bite'],
+};
+const prompts = ['Surprise me', 'Something under $20', 'A vegetarian option'];
+
+function chatDishGroup(ids, reasons, eager = false) {
+  const dishes = ids.slice(0, 3).map(byId).filter(Boolean);
+  if (!dishes.length) return '';
+  return `<div class="chat-dishes" aria-label="Suggested dishes">${dishes
+    .map((d) => {
+      const id = escape(d.id),
+        name = escape(d.name);
+      return `<article class="chat-dish" data-suggested-id="${id}">
+      <button type="button" class="chat-dish-detail" data-dish="${id}" data-pick-reason="${escape(reasons?.[d.id])}" aria-label="View ${name} and photos">
+        <span class="chat-photo">${art(d, 0, !eager)}<span class="chat-expand">${icon('expand', 15)}</span></span>
+        <span class="chat-dish-name">${name}</span>
+      </button>
+      <div class="chat-dish-foot"><strong class="chat-price">${price(d.price)}</strong><button type="button" class="chat-add" data-add="${id}" aria-label="Add ${name} to your bag">${icon('plus', 16)}</button></div>
+    </article>`;
+    })
+    .join('')}</div>`;
+}
+
+function starterPicks() {
+  if (store.recStatus === 'loading' || (!store.recs && !store.recError))
+    return loading('Finding a few dishes for you…');
+  if (store.recError) return errorBlock(store.recError, 'retry-picks');
+  const cards = chatDishGroup(
+    store.recs.dishIds || [],
+    store.recs.reasons,
+    true,
+  );
+  if (!cards)
+    return '<p class="no-starter-picks">I couldn’t find a dish for your current preferences. What would you like to change?</p>';
+  return `<h3>Picked for you</h3>${cards}`;
+}
+
+function welcomeMessage() {
+  const name = escape(store.user.name.trim().split(/\s+/)[0]);
+  const [greeting, meal] = occasions[store.ctx.slot] || ['Hello', 'a meal'];
+  const question = meal.startsWith('a')
+    ? `What sounds good for ${meal} this ${escape(store.ctx.day)}?`
+    : `What sounds good for ${escape(store.ctx.day)} ${meal}?`;
+  return `<section class="hello" aria-label="Welcome from Saffron">
+    <div class="assistant-signature"><span class="signature-icon">${icon('bloom', 18)}</span>Saffron</div>
+    <h2>${greeting}, <em>${name}.</em></h2><p>${question}</p>
+    <div class="starter-picks">${starterPicks()}</div>
+    <div class="suggested" aria-label="Suggested messages">${prompts.map((p) => `<button type="button" data-prompt="${escape(p)}">${escape(p)}</button>`).join('')}</div>
+    </section>`;
+}
+
 function chatMessage(m) {
-  const mine = m.role === 'user',
-    items = (m.dishIds || []).map(byId).filter(Boolean);
-  const previousContext =
+  const mine = m.role === 'user';
+  const previous =
     m.context &&
     (m.context.day !== store.ctx.day || m.context.slot !== store.ctx.slot);
-  const contextLabel = previousContext
-    ? ' · ' + escape(contextText(m.context))
-    : '';
-  return `<div class="message ${mine ? 'mine' : 'theirs'}"><span class="message-label">${mine ? 'You' : 'Saffron'}${contextLabel}</span><div class="message-text">${escape(m.text)}</div>
-  ${!mine && items.length ? `<div class="message-dishes">${items.map((d) => `<button data-dish="${escape(d.id)}" data-pick-reason="${escape(m.reasons?.[d.id] || '')}">${art(d)}<span>${escape(d.name)}</span></button>`).join('')}</div>` : ''}
-  </div>`;
+  const contextLabel = previous ? ' · ' + escape(contextText(m.context)) : '';
+  return `<div class="message ${mine ? 'mine' : 'theirs'}">
+    <span class="message-label">${mine ? '' : `<span class="signature-icon">${icon('bloom', 15)}</span>`}${mine ? 'You' : 'Saffron'}${contextLabel}</span>
+    <div class="message-text">${escape(m.text)}</div>
+    ${mine ? '' : chatDishGroup(m.dishIds || [], m.reasons, m === store.messages.at(-1))}
+    </div>`;
 }
-function chatPanel() {
-  const first = store.user.name.trim().split(/\s+/)[0];
-  return `<section class="chat-panel" aria-label="Table assistant"><div class="chat-head"><div class="assistant-mark">${icon('bloom', 25)}</div><div><h2>Table assistant</h2></div>${iconButton('new-chat', 'Start a new chat', 'edit', store.chatSending ? 'disabled' : '')}</div>
-  <div class="chat-log" id="chat-log" aria-live="polite" aria-relevant="additions text">
-  ${!store.chatLoaded && !store.chatError ? loading('Opening conversation…') : ''}
-  ${store.chatLoaded && !store.messages.length ? `<div class="hello"><span class="message-label">Saffron</span><p>Hi ${escape(first)}! What sounds good today?</p><small>Tell me a craving, a budget, or an ingredient you love.</small></div>` : ''}
-  ${store.messages.map(chatMessage).join('')}
-  ${store.chatSending ? `<div class="thinking" role="status"><i></i><i></i><i></i><span>Saffron is thinking</span></div>` : ''}
-  ${store.chatError ? errorBlock(store.chatError, store.chatLoaded ? 'retry-chat' : 'retry-history-chat', store.chatLoaded ? 'Retry message' : 'Reload chat') : ''}</div>
-  <div class="chat-input-area">${!store.messages.length ? `<div class="suggested">${prompts.map((p) => `<button data-prompt="${escape(p)}" ${store.chatSending || !store.chatLoaded ? 'disabled' : ''}>${escape(p)}</button>`).join('')}</div>` : ''}
-  <form id="chat-form" class="composer"><textarea id="chat-input" rows="1" maxlength="1600" placeholder="Ask your table assistant…" aria-label="Message your table assistant">${escape(store.draft)}</textarea>
-  <button class="send" type="submit" aria-label="Send message" ${store.chatSending || !store.chatLoaded || !store.draft.trim() ? 'disabled' : ''}>${icon('send', 19)}</button></form>
-  <button class="memory-link" data-action="memory">${icon('memory', 15)}<span>Taste memory</span></button></div></section>`;
+
+function chatContents() {
+  const opening = store.chatLoaded && !store.messages.length;
+  return `<div class="thread-content">
+    ${!store.chatLoaded && !store.chatError ? loading('Opening conversation…') : ''}
+    ${opening ? welcomeMessage() : store.messages.map(chatMessage).join('')}
+    ${store.chatSending ? `<div class="thinking" role="status"><i></i><i></i><i></i><span>Saffron is thinking</span></div>` : ''}
+    ${store.chatError ? errorBlock(store.chatError, store.chatLoaded ? 'retry-chat' : 'retry-history-chat', store.chatLoaded ? 'Retry message' : 'Reload chat') : ''}
+    </div>`;
 }
-function recomArea() {
-  const rec = store.recs,
-    items = (rec?.dishIds || []).map(byId).filter(Boolean);
-  let content;
-  if (store.recStatus === 'loading' && !rec)
-    content = loading('Finding dishes for your table…');
-  else if (store.recError) content = errorBlock(store.recError, 'retry-picks');
-  else if (!items.length)
-    content = `<div class="empty inline-empty">${icon('menu', 28)}<h3>No matching dishes</h3><p>Try changing the time or tell the assistant which preferences are flexible.</p><button class="outline" data-tab="menu">Browse menu</button></div>`;
-  else
-    content = `<div class="recommend-grid" ${store.recStatus === 'loading' ? 'aria-busy="true"' : ''}>${items
-      .slice(0, 4)
-      .map((d, i) => card(d, i, rec.reasons?.[d.id]))
-      .join('')}</div>`;
-  return `<section class="picks"><div class="section-heading"><div><h2>Picked for you</h2></div><button data-tab="menu" class="text-button browse-link">Full menu ${icon('menu', 15)}</button></div>${content}</section>`;
-}
+
 function tablePage() {
-  return `<div class="page-head"><div><h1>Your <em>table.</em></h1></div>${contexts()}</div>
-  <div class="table-layout"><div id="chat-pane">${chatPanel()}</div><div id="recommendations">${recomArea()}</div></div>`;
+  return `<section class="chat-panel" aria-label="Table assistant">
+    <header class="chat-head"><h1>My <em>table.</em></h1>${contexts()}<div class="chat-actions">
+    <button type="button" class="chat-tool" data-action="memory" aria-label="Taste memory">${icon('memory', 16)}<span>Taste memory</span></button>
+    <button type="button" class="chat-tool" data-action="new-chat" aria-label="Start a new chat" ${!store.chatLoaded || !store.messages.length || store.chatSending ? 'disabled' : ''}>${icon('edit', 16)}<span>New chat</span></button>
+    </div></header>
+    <div class="chat-log" id="chat-log" role="log" aria-label="Table conversation" aria-live="polite" aria-relevant="additions text">${chatContents()}</div>
+    <div class="chat-input-area"><form id="chat-form" class="composer"><textarea id="chat-input" rows="1" maxlength="1600" placeholder="Ask your table assistant…" aria-label="Message your table assistant">${escape(store.draft)}</textarea>
+    <button class="send" type="submit" aria-label="Send message" ${store.chatSending || !store.chatLoaded || !store.draft.trim() ? 'disabled' : ''}>${icon('send', 20)}</button></form></div></section>`;
 }
+
 function menuPage() {
   const categories = ['All', ...new Set(store.menu.map((d) => d.category))],
     dishes = store.menu.filter(
@@ -339,6 +377,11 @@ function adminPage() {
   }`;
 }
 function render() {
+  if (app.contains(toastBox)) document.body.append(toastBox);
+  app.classList.toggle(
+    'table-view',
+    Boolean(store.user && store.tab === 'table'),
+  );
   if (!store.initialized) {
     app.innerHTML = `<main class="boot">${brand()}${loading('Setting your table…')}</main>`;
     return;
@@ -355,21 +398,42 @@ function render() {
   }[store.tab]();
   app.innerHTML = `${shellHeader()}<main class="wrap app-main" id="main-content" aria-label="${escape(tabTitle())}">${page}</main>
   <nav class="mobile-nav" aria-label="Mobile navigation">${navLinks()}</nav>`;
-  if (store.tab === 'table') scrollChat();
+  if (store.tab === 'table') {
+    el('.chat-input-area').prepend(toastBox);
+    positionChat();
+  }
 }
-function renderChat() {
-  const p = el('#chat-pane');
-  if (!p) return;
-  p.innerHTML = chatPanel();
-  scrollChat();
+function positionChat() {
+  const log = el('#chat-log');
+  if (!log) return;
+  // Align the top of a long new reply with the top of the reading area.
+  const latest = Array.from(log.querySelectorAll('.message')).at(-1);
+  log.scrollTop = !store.messages.length
+    ? 0
+    : latest && latest.clientHeight > log.clientHeight
+      ? latest.getBoundingClientRect().top -
+        log.getBoundingClientRect().top +
+        log.scrollTop
+      : log.scrollHeight;
+}
+function renderChat(follow = false) {
+  const log = el('#chat-log');
+  if (!log) return;
+  const previousTop = log.scrollTop;
+  const atEnd = log.scrollHeight - previousTop - log.clientHeight < 40;
+  log.innerHTML = chatContents();
+  if (follow || atEnd || !store.messages.length) positionChat();
+  else log.scrollTop = previousTop;
+  const input = el('#chat-input');
+  if (input.value !== store.draft) input.value = store.draft;
+  el('#chat-form .send').disabled =
+    store.chatSending || !store.chatLoaded || !store.draft.trim();
+  el('[data-action="new-chat"]', app).disabled =
+    store.chatSending || !store.chatLoaded || !store.messages.length;
 }
 function renderPicks() {
-  const p = el('#recommendations');
-  if (p) p.innerHTML = recomArea();
-}
-function scrollChat() {
-  const p = el('#chat-log');
-  if (p) p.scrollTop = p.scrollHeight;
+  const picks = el('.starter-picks');
+  if (picks) picks.innerHTML = starterPicks();
 }
 function renderBagCount() {
   const b = el('.bag-button');
@@ -435,15 +499,26 @@ async function sendChat(text, retry = false) {
   store.chatError = '';
   store.draft = '';
   const version = loadingRevision;
-  const context = { ...store.ctx };
+  const context =
+    retry && lastChat ? lastChat.message.context : { ...store.ctx };
+  const group = Array.from(
+    document.querySelectorAll('#chat-log .chat-dishes'),
+  ).at(-1);
+  const displayedDishIds =
+    retry && lastChat
+      ? lastChat.displayedDishIds
+      : Array.from(
+          group?.querySelectorAll('[data-suggested-id]') || [],
+          (card) => card.dataset.suggestedId,
+        );
   if (retry && lastChat && store.messages.at(-1) === lastChat.message)
     store.messages.pop();
   const message = { role: 'user', text, context };
   store.messages.push(message);
-  lastChat = { text, message };
-  renderChat();
+  lastChat = { text, message, displayedDishIds };
+  renderChat(true);
   try {
-    const r = await api('chat', { text, context });
+    const r = await api('chat', { text, context, displayedDishIds });
     if (version !== loadingRevision) return;
     store.messages.push({
       role: 'assistant',
@@ -486,7 +561,6 @@ async function newChat() {
     store.chatError = '';
     lastChat = null;
     requestRecs();
-    announce('New chat started. Your taste memory is saved.');
   } catch (e) {
     if (version === loadingRevision) announce(e.message);
   } finally {
