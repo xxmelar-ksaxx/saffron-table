@@ -743,16 +743,23 @@ function modelDish(selection, { menu, text, lastTurn, cards, bagItems }) {
   if (!selection || typeof selection.dishId !== 'string') return null;
   const dish = menu.find((item) => item.id === selection.dishId);
   if (!dish) return null;
+  if (selection.source === 'card' || selection.source === 'menu') {
+    if (
+      selection.position != null &&
+      (!Number.isInteger(selection.position) ||
+        cards[selection.position - 1] !== dish.id)
+    )
+      return null;
+    // A name and a card can refer to the same visible dish. DeepSeek resolves
+    // the meaning; the actual display grounds the ID without a second proof.
+    if (cards.includes(dish.id)) return dish;
+  }
   switch (selection.source) {
     case 'offer':
       return focalOffer(lastTurn, menu) === dish.id ? dish : null;
-    case 'card':
-      return Number.isInteger(selection.position) &&
-        cards[selection.position - 1] === dish.id
-        ? dish
-        : null;
     case 'menu': {
       const mention = norm(selection.mention);
+      if (containsTerm(text, dish.name)) return dish;
       if (mention.length < 3 || !containsTerm(text, mention)) return null;
       const matches = menu.filter(
         (item) =>

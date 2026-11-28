@@ -69,6 +69,25 @@ function browser(base) {
     return {status: res.status, ...(await res.json())};
   };
 }
+async function seedChat(
+  db,
+  email,
+  context,
+  {messages, constraints = {}, preferences},
+) {
+  const chat = {
+    contextKey: context.day + '/' + context.slot,
+    orderAnchor: null,
+    constraints,
+    messages: messages.map((message) => ({
+      ...message,
+      context,
+      orderAnchor: null,
+    })),
+  };
+  const update = preferences ? {chat, preferences} : {chat};
+  await db.collection('saffron_diners').updateOne({_id: email}, {$set: update});
+}
 if (process.env.RUN_API_INTEGRATION === '1')
   test('MongoDB end-to-end: identity, scoped memory, order retries, isolation and admin totals', async (t) => {
     const f = await fixture({deepseek: process.env.CHECK_DEEPSEEK === '1'});
@@ -223,6 +242,123 @@ if (process.env.RUN_API_INTEGRATION === '1')
     );
   });
 
+if (
+  process.env.RUN_API_INTEGRATION === '1' &&
+  process.env.CHECK_DEEPSEEK === '1'
+)
+  test('live dish selection resolves shorthand against the options and the preceding question', async (t) => {
+    const f = await fixture({deepseek: true});
+    t.after(f.close);
+    const breakfast = {
+      context: {day: 'Sunday', slot: 'breakfast'},
+      preferences: {rules: [{field: 'like', value: 'chicken'}]},
+      user: 'show me the options',
+      assistant:
+        "Here are the breakfast options: Skillet Shakshuka, Labneh Toast, and Date Pancakes. Since you enjoy chicken, I'd point you to the Skillet Shakshuka for a savory, eggy start — the chicken dishes on the menu are lunch and dinner plates.",
+      dishIds: ['shakshuka', 'labneh-toast', 'date-pancakes'],
+      offerDishId: 'shakshuka',
+    };
+
+    // Seed a prior exchange so all cases see precisely the referenced cards,
+    // regardless of which dishes a fresh live recommendation would rank first.
+    async function replyTo(prior, text) {
+      const diner = browser(f.url);
+      const email = randomUUID() + '@example.test';
+      assert.equal((await diner('login', {name: 'Guest', email})).status, 200);
+      const {context, dishIds, offerDishId} = prior;
+      await seedChat(f.db, email, context, {
+        preferences: prior.preferences,
+        messages: [
+          {role: 'user', text: prior.user},
+          {role: 'assistant', text: prior.assistant, dishIds, offerDishId},
+        ],
+      });
+      const result = await diner('chat', {
+        text,
+        context,
+        displayedDishIds: dishIds,
+        bagItems: [],
+        expectedEmail: email,
+        requestId: randomUUID(),
+      });
+      assert.equal(result.status, 200, result.error);
+      assert.equal(result.provider, 'deepseek');
+      assert.deepEqual((await diner('orders')).orders, []);
+      return result;
+    }
+
+    await t.test(
+      'pancakes selects Date Pancakes despite a different primary offer',
+      async () => {
+        const chosen = await replyTo(breakfast, 'i want the pancakes');
+        assert.deepEqual(
+          chosen.bagAction,
+          {type: 'add', dishId: 'date-pancakes', quantity: 1},
+          chosen.reply,
+        );
+        assert.match(chosen.reply, /Date Pancakes/i);
+        assert.deepEqual(chosen.dishIds, []);
+        assert.equal(chosen.awaitingSelection, false);
+      },
+    );
+
+    await t.test(
+      'a distinctive ingredient description selects the other breakfast card',
+      async () => {
+        const chosen = await replyTo(
+          breakfast,
+          "I'll have the one with mint and cucumber, please.",
+        );
+        assert.deepEqual(
+          chosen.bagAction,
+          {type: 'add', dishId: 'labneh-toast', quantity: 1},
+          chosen.reply,
+        );
+        assert.deepEqual(chosen.dishIds, []);
+      },
+    );
+
+    await t.test(
+      'a shorthand that fits two visible dishes asks which one',
+      async () => {
+        const clarification = await replyTo(
+          {
+            context: {day: 'Saturday', slot: 'lunch'},
+            user: 'What chicken dishes do you have?',
+            assistant:
+              'There’s the Lemon Chicken Bowl and the Chicken Caesar. Which would you like?',
+            dishIds: ['lemon-chicken-bowl', 'chicken-caesar'],
+            offerDishId: null,
+          },
+          "I'll have the chicken one.",
+        );
+        assert.equal(clarification.bagAction, null, clarification.reply);
+        assert.equal(clarification.awaitingSelection, true);
+        assert.match(clarification.reply, /Lemon Chicken Bowl/i);
+        assert.match(clarification.reply, /Chicken Caesar/i);
+      },
+    );
+
+    await t.test(
+      'answering which dish to describe keeps the bag untouched',
+      async () => {
+        const details = await replyTo(
+          {
+            ...breakfast,
+            user: "I'm just browsing. Please tell me about the ingredients without adding anything.",
+            assistant:
+              'Which breakfast dish would you like me to describe: Skillet Shakshuka, Labneh Toast, or Date Pancakes?',
+            offerDishId: null,
+          },
+          'i want the pancakes',
+        );
+        assert.equal(details.bagAction, null, details.reply);
+        assert.match(details.reply, /Date Pancakes/i);
+        assert.match(details.reply, /syrup|yogurt|flour/i);
+      },
+    );
+  });
+
 if (process.env.RUN_API_INTEGRATION === '1')
   test('a conversational selection is idempotent, personal, and remains separate from checkout', async (t) => {
     const f = await fixture({deepseek: process.env.CHECK_DEEPSEEK === '1'});
@@ -352,20 +488,8 @@ if (
       assert.equal((await diner('login', {name, email})).status, 200);
       let displayedDishIds = (await diner('recommend', {context})).dishIds;
       if (priorChat) {
-        const chat = {
-          contextKey: context.day + '/' + context.slot,
-          orderAnchor: null,
-          constraints: priorChat.constraints,
-          messages: priorChat.messages.map((m) => ({
-            ...m,
-            context,
-            orderAnchor: null,
-          })),
-        };
-        await f.db
-          .collection('saffron_diners')
-          .updateOne({_id: email}, {$set: {chat}});
-        displayedDishIds = chat.messages.at(-1).dishIds;
+        await seedChat(f.db, email, context, priorChat);
+        displayedDishIds = priorChat.messages.at(-1).dishIds;
       }
       return async function send(text) {
         const result = await diner('chat', {

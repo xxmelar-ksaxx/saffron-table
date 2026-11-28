@@ -831,22 +831,20 @@ test('model selections are grounded and validated independently of conversationa
     },
   ];
   let selection;
-  t.mock.method(globalThis, 'fetch', async () =>
-    Response.json({
-      choices: [
-        {
-          message: {
-            content: JSON.stringify({
-              intent: 'accept',
-              brief: 'Diner is choosing a dish.',
-              selection,
-              actions: [],
-            }),
-          },
-        },
-      ],
-    }),
-  );
+  t.mock.method(globalThis, 'fetch', async (_url, options) => {
+    const input = JSON.parse(JSON.parse(options.body).messages.at(-1).content);
+    const value = input.dishes
+      ? { purpose: 'add', matches: [selection.dishId] }
+      : {
+          intent: 'accept',
+          brief: 'Diner is choosing a dish.',
+          selection,
+          actions: [],
+        };
+    return Response.json({
+      choices: [{ message: { content: JSON.stringify(value) } }],
+    });
+  });
   const choose = (
     s,
     opts = {},
@@ -877,8 +875,8 @@ test('model selections are grounded and validated independently of conversationa
     (
       await choose({
         source: 'menu',
-        dishId: cards[1],
-        mention: 'Lemon Chicken Bowl',
+        dishId: 'date-pancakes',
+        mention: 'Date Pancakes',
       })
     ).bagAction,
     null,
@@ -910,6 +908,68 @@ test('model selections are grounded and validated independently of conversationa
   };
   assert.equal(
     (await choose(offer, { messages: [...messages, stale] })).bagAction,
+    null,
+  );
+});
+
+test('a model-selected visible dish needs neither an ordinal nor an exact-title quotation', async (t) => {
+  const cards = ['shakshuka', 'labneh-toast', 'date-pancakes'];
+  const offered = {
+    role: 'assistant',
+    text: 'Try the Skillet Shakshuka. There is also Labneh Toast or Date Pancakes.',
+    dishIds: cards,
+    offerDishId: 'shakshuka',
+  };
+  const clarification = {
+    role: 'assistant',
+    text: 'Which dish would you like me to add — Skillet Shakshuka, Labneh Toast, or Date Pancakes?',
+    dishIds: [],
+    awaitingSelection: true,
+  };
+  let selection;
+  let matches = ['date-pancakes'];
+  t.mock.method(globalThis, 'fetch', async (_url, options) => {
+    const input = JSON.parse(JSON.parse(options.body).messages.at(-1).content);
+    const value = input.dishes
+      ? { purpose: 'add', matches }
+      : {
+          intent: 'accept',
+          brief: 'The diner has chosen Date Pancakes.',
+          actions: [],
+          selection: { quantity: 1, dishId: 'date-pancakes', ...selection },
+        };
+    return Response.json({
+      choices: [{ message: { content: JSON.stringify(value) } }],
+    });
+  });
+  for (const [text, source, mention, history] of [
+    ['i want the pancakes', 'menu', undefined, [offered]],
+    ['i want the pancake', 'menu', 'Date Pancakes', [offered]],
+    ['the sweet one with syrup', 'card', undefined, [offered]],
+    ['pancake', 'card', undefined, [offered, clarification]],
+  ]) {
+    selection = { source, mention };
+    const reply = await talk(text, { apiKey: 'fixture', messages: history });
+    assert.deepEqual(reply.bagAction, {
+      type: 'add',
+      dishId: 'date-pancakes',
+      quantity: 1,
+    });
+    assert.equal(reply.awaitingSelection, false);
+  }
+  matches = ['labneh-toast', 'date-pancakes'];
+  selection = { source: 'card' };
+  const ambiguous = await talk('the breakfast one', {
+    apiKey: 'fixture',
+    messages: [offered],
+  });
+  assert.equal(ambiguous.bagAction, null);
+  assert.equal(ambiguous.awaitingSelection, true);
+  matches = ['date-pancakes'];
+  selection = { source: 'card', position: 1 };
+  assert.equal(
+    (await talk('the first one', { apiKey: 'fixture', messages: [offered] }))
+      .bagAction,
     null,
   );
 });
