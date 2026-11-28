@@ -388,12 +388,6 @@ textarea::placeholder {
 .login-form .notice {
   margin-bottom: 0.75rem;
 }
-.welcome-foot {
-  max-width: 390px;
-  font-size: 0.78rem;
-  color: var(--muted);
-  margin-top: 0.8rem;
-}
 .welcome-image {
   min-width: 0;
   animation: enter 0.8s 0.05s ease-out both;
@@ -1421,9 +1415,6 @@ textarea::placeholder {
   }
   .login-form .field {
     margin-bottom: 0.7rem;
-  }
-  .welcome-foot {
-    max-width: none;
   }
   .desktop-nav {
     display: none;

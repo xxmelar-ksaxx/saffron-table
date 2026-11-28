@@ -284,7 +284,6 @@ function welcome() {
     <label for="guest-name">Your name</label><div class="field"><input id="guest-name" name="name" type="text" autocomplete="given-name" maxlength="80" required placeholder="First name" value="${escape(loginFields.name)}" ${store.loginBusy ? 'disabled' : ''} /></div>` : `
     <label for="guest-email">Email address</label><div class="field"><input id="guest-email" name="email" type="email" autocomplete="email" maxlength="254" required placeholder="you@example.com" value="${escape(loginFields.email)}" ${store.loginBusy ? 'disabled' : ''} /></div>`}
   ${store.loginError ? errorBlock(store.loginError) : ''}<button class="primary wide" type="submit" ${store.loginBusy ? 'disabled' : ''}>${store.loginBusy ? 'Opening your table…' : 'Take a seat'}</button></form>
-  <p class="welcome-foot">We use your email to remember your visits. No password or emails.</p>
   </div><div id="welcome-photo" class="welcome-image">${featurePhoto()}</div></main></div>`;
 }
 const tabs = [
