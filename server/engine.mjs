@@ -1,0 +1,727 @@
+import {
+  allergenGroups,
+  containsTerm,
+  hasAllergen,
+  norm,
+  parseConversation,
+  validAction,
+} from './interpret.mjs';
+
+const money = (n) =>
+  new Intl.NumberFormat('en-US', {
+    style: 'currency',
+    currency: 'USD',
+    maximumFractionDigits: Number.isInteger(n) ? 0 : 2,
+  }).format(n);
+const slotLabel = {
+  breakfast: 'breakfast',
+  lunch: 'lunch',
+  afternoon: 'afternoon orders',
+  dinner: 'dinner',
+  late: 'late-night orders',
+};
+const list = (xs) =>
+  new Intl.ListFormat('en-US', { style: 'long', type: 'conjunction' }).format(
+    xs,
+  );
+const starterPicks = {
+  breakfast: ['shakshuka', 'labneh-toast', 'date-pancakes'],
+  lunch: ['lemon-chicken-bowl', 'falafel-wrap', 'chicken-caesar'],
+  afternoon: ['hummus', 'labneh-toast', 'pistachio-baklava'],
+  dinner: ['shish-tawook', 'wild-mushroom-risotto', 'harissa-salmon'],
+  late: ['chicken-shawarma', 'halloumi-bites', 'chocolate-tahini-brownie'],
+};
+// The restaurant uses a Monday–Sunday service week. The demo's day selector chooses
+// a weekday within this week; merely moving it never advances the service week.
+const restaurantDate = new Intl.DateTimeFormat('en-CA', {
+  timeZone: 'Asia/Riyadh',
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+});
+export function serviceWeek(now = new Date()) {
+  const parts = Object.fromEntries(
+    restaurantDate.formatToParts(new Date(now)).map((p) => [p.type, p.value]),
+  );
+  const day = new Date(
+    Date.UTC(Number(parts.year), Number(parts.month) - 1, Number(parts.day)),
+  );
+  day.setUTCDate(day.getUTCDate() - ((day.getUTCDay() + 6) % 7));
+  return day.toISOString().slice(0, 10);
+}
+const listFields = new Set(['like', 'avoid', 'allergen', 'diet', 'want']);
+const cleanRules = (rules) =>
+  Array.isArray(rules)
+    ? rules
+        .filter((r) => r && typeof r === 'object' && !Array.isArray(r))
+        .slice(-120)
+    : [];
+const current = (rule, context) =>
+  (!rule.day || norm(rule.day) === norm(context.day)) &&
+  (!rule.slot || rule.slot === context.slot);
+const scoped = (rule) =>
+  [rule.day, slotLabel[rule.slot]].filter(Boolean).join(' ');
+const specific = (rule) => Number(!!rule.day) + Number(!!rule.slot);
+function sameValue(a, b) {
+  if (a.field === 'allergen' && b.field === 'allergen')
+    return (
+      allergenGroups(a.value).join('|') === allergenGroups(b.value).join('|')
+    );
+  return a.value === b.value;
+}
+function applyAction(rules, a) {
+  const sameScope = (r) =>
+    (r.day || null) === a.day && (r.slot || null) === a.slot;
+  const opposite =
+    a.field === 'like' ? 'avoid' : a.field === 'avoid' ? 'like' : null;
+  const kept = rules.filter((r) => {
+    if (!sameScope(r)) return true;
+    if (r.field === opposite && a.op === 'set' && sameValue(r, a)) return false;
+    if (r.field !== a.field) return true;
+    return listFields.has(a.field) && !sameValue(r, a);
+  });
+  if (a.op === 'set') {
+    const { op, scope, ...rule } = a;
+    kept.push(rule);
+  }
+  return kept.slice(-120);
+}
+function updateRules(preferences, constraints, actions) {
+  let saved = cleanRules(preferences?.rules),
+    session = cleanRules(constraints?.rules);
+  if (actions.some((a) => a.field === 'want' && a.op === 'set'))
+    session = session.filter((r) => r.field !== 'want');
+  for (const action of actions) {
+    const a = validAction(action);
+    if (!a) continue;
+    if (a.scope === 'saved') {
+      saved = applyAction(saved, a);
+      // An explicit durable edit supersedes an old one-order setting for the same fact.
+      session = session.filter(
+        (r) =>
+          r.field !== a.field || (listFields.has(a.field) && !sameValue(r, a)),
+      );
+    } else {
+      session = applyAction(session, a);
+    }
+  }
+  return { preferences: { rules: saved }, constraints: { rules: session } };
+}
+function valueRules(rules, field) {
+  return rules.filter((r) => r.field === field);
+}
+const last = (rules, field) => valueRules(rules, field).at(-1);
+function dietMatches(dish, diet) {
+  const tags = dish.tags.map(norm);
+  if (diet === 'pescatarian')
+    return (
+      ['vegetarian', 'vegan', 'seafood', 'fish'].some((tag) =>
+        tags.includes(tag),
+      ) &&
+      !['beef', 'steak', 'chicken', 'pork', 'lamb', 'bacon'].some((meat) =>
+        dish.ingredients.some((ingredient) => containsTerm(ingredient, meat)),
+      )
+    );
+  if (diet === 'vegetarian')
+    return tags.includes('vegetarian') || tags.includes('vegan');
+  return tags.includes(diet);
+}
+function termMatches(dish, term) {
+  if (['vegan', 'vegetarian', 'pescatarian'].includes(term))
+    return dietMatches(dish, term);
+  if (term === 'gluten free') return !hasAllergen(dish, 'gluten');
+  if (term === 'dairy free') return !hasAllergen(dish, 'milk');
+  if (term === 'spicy') return dish.spice >= 2;
+  if (term === 'mild') return dish.spice <= 1;
+  if (term === 'meat') return !dietMatches(dish, 'vegetarian');
+  if (term === 'red meat')
+    return ['beef', 'lamb', 'pork'].some((meat) =>
+      dish.ingredients.some((item) => containsTerm(item, meat)),
+    );
+  if (
+    [
+      'dairy',
+      'gluten',
+      'nuts',
+      'tree nuts',
+      'seafood',
+      'milk',
+      'fish',
+      'shellfish',
+      'sesame',
+      'peanuts',
+      'eggs',
+      'soy',
+    ].includes(term)
+  )
+    return hasAllergen(dish, term);
+  const searchable = [
+    dish.name,
+    dish.category,
+    ...dish.ingredients,
+    ...dish.tags,
+  ];
+  return searchable.some((value) => containsTerm(value, term));
+}
+function hardMatch(dish, rules) {
+  return rules.every((r) => {
+    switch (r.field) {
+      case 'diet':
+        return dietMatches(dish, r.value);
+      case 'allergen':
+        return (
+          Array.isArray(dish.allergens) &&
+          Array.isArray(dish.ingredients) &&
+          !hasAllergen(dish, r.value)
+        );
+      case 'avoid':
+        return !termMatches(dish, r.value);
+      case 'want':
+        return termMatches(dish, r.value);
+      case 'budget':
+        return r.exclusive ? dish.price < r.value : dish.price <= r.value;
+      default:
+        return true;
+    }
+  });
+}
+function percentile(sorted, p) {
+  const pos = (sorted.length - 1) * p,
+    lo = Math.floor(pos);
+  return sorted[lo] + (sorted[Math.ceil(pos)] - sorted[lo]) * (pos - lo);
+}
+function orderSample(order, byId) {
+  const items = (order.items || []).filter(
+    (i) =>
+      i.dishId !== order.treat?.dishId &&
+      byId.has(i.dishId) &&
+      i.quantity > 0 &&
+      Number.isFinite(i.unitPrice) &&
+      i.unitPrice >= 0,
+  );
+  if (!items.length) return null;
+  const count = items.reduce((n, i) => n + i.quantity, 0);
+  const perDish =
+    items.reduce((n, i) => n + i.unitPrice * i.quantity, 0) / count;
+  return { ctx: order.context || {}, items, perDish };
+}
+function historyProfile(menu, orders, ctx) {
+  const byId = new Map(menu.map((d) => [d.id, d]));
+  const all = orders.map((order) => orderSample(order, byId)).filter(Boolean);
+  const sameTime = all.filter((s) => s.ctx.slot === ctx.slot);
+  const exact = sameTime.filter((s) => s.ctx.day === ctx.day);
+  const cohort =
+    exact.length >= 2 ? exact : sameTime.length >= 2 ? sameTime : all;
+  const label =
+    exact.length >= 2
+      ? ctx.day + ' ' + slotLabel[ctx.slot]
+      : sameTime.length >= 2
+        ? slotLabel[ctx.slot]
+        : 'previous';
+  const prices = cohort.map((s) => s.perDish).sort((a, b) => a - b);
+  const range =
+    prices.length >= 2
+      ? {
+          median: percentile(prices, 0.5),
+          low: Math.floor(percentile(prices, 0.25)),
+          high: Math.ceil(percentile(prices, 0.75)),
+          label,
+          count: prices.length,
+        }
+      : null;
+  const evidence = new Map();
+  function record(feature, weight) {
+    evidence.set(feature, (evidence.get(feature) || 0) + weight);
+  }
+  for (const sample of all) {
+    // At a different time the evidence is deliberately weak. Every order contributes once per feature.
+    const weight =
+      sample.ctx.slot === ctx.slot
+        ? sample.ctx.day === ctx.day
+          ? 1
+          : 0.5
+        : 0.09;
+    const features = new Set();
+    for (const item of sample.items) {
+      const d = byId.get(item.dishId);
+      features.add('dish:' + d.id);
+      features.add('cat:' + d.category);
+      for (const tag of d.tags) {
+        // Diet/allergy/spending restrictions can only be declared; never infer them from an order.
+        if (
+          !['gluten-free', 'vegetarian', 'vegan', 'high-protein'].includes(tag)
+        )
+          features.add('tag:' + tag);
+      }
+    }
+    for (const f of features) record(f, weight);
+  }
+  const peers = sameTime
+    .filter((s) => s.ctx.day !== ctx.day)
+    .map((s) => s.perDish)
+    .sort((a, b) => a - b);
+  const occasional =
+    exact.length >= 3 &&
+    peers.length >= 3 &&
+    range.median >= percentile(peers, 0.5) * 1.3;
+  const counts = new Map();
+  for (const sample of cohort) {
+    for (const category of new Set(
+      sample.items.map((item) => byId.get(item.dishId).category),
+    )) {
+      counts.set(category, (counts.get(category) || 0) + 1);
+    }
+  }
+  const favorite = [...counts].sort((a, b) => b[1] - a[1])[0];
+  const taste =
+    favorite && favorite[1] >= 2 && favorite[1] > cohort.length / 2
+      ? 'You chose ' +
+        favorite[0] +
+        ' on ' +
+        favorite[1] +
+        ' of ' +
+        cohort.length +
+        ' ' +
+        label +
+        ' orders.'
+      : null;
+  return { evidence, range, occasional, taste };
+}
+const styleTerms = new Map([
+  ['grilled', 'grilled'],
+  ['light', 'light'],
+  ['spicy', 'spicy'],
+  ['mild', 'mild'],
+  ['sweet', 'sweet'],
+  ['savory', 'savory'],
+  ['creamy', 'creamy'],
+  ['crunchy', 'crunchy'],
+  ['smoky', 'smoky'],
+  ['garlicky', 'garlicky'],
+  ['earthy', 'earthy'],
+  ['cheesy', 'cheesy'],
+  ['floral', 'floral'],
+  ['fluffy', 'fluffy'],
+  ['shareable', 'shareable'],
+  ['crispy', 'crispy'],
+  ['citrus', 'citrusy'],
+  ['high protein', 'high-protein'],
+  ['gluten free', 'gluten-free'],
+  ['vegan', 'vegan'],
+  ['vegetarian', 'vegetarian'],
+]);
+const capitalize = (text) => text.charAt(0).toUpperCase() + text.slice(1);
+function tasteLabel(value) {
+  return styleTerms.has(value) ? styleTerms.get(value) + ' dishes' : value;
+}
+function tasteReason(dish, term) {
+  const ingredients = list(dish.ingredients.slice(0, 2));
+  if (styleTerms.has(term))
+    return capitalize(styleTerms.get(term)) + ', with ' + ingredients + '.';
+  const matching = dish.ingredients.find((i) => containsTerm(i, term));
+  if (matching) {
+    const other = dish.ingredients.find((i) => i !== matching);
+    return 'Features ' + matching + (other ? ' with ' + other : '') + '.';
+  }
+  return (
+    'A pick for your taste in ' +
+    tasteLabel(term) +
+    ', made with ' +
+    ingredients +
+    '.'
+  );
+}
+function ruleText(r) {
+  const labels = {
+    like: 'you enjoy ' + tasteLabel(r.value),
+    avoid: 'you avoid ' + tasteLabel(r.value),
+    allergen: 'you avoid ' + r.value + ' because of an allergy or intolerance',
+    diet: 'you follow a ' + r.value + ' diet',
+    spice: 'you prefer ' + r.value + ' dishes',
+    budget:
+      (r.exclusive ? 'your limit is under ' : 'your limit is ') +
+      (r.field === 'budget' ? money(r.value) : ''),
+    usualBudget:
+      'you usually spend around ' +
+      (r.field === 'usualBudget' ? money(r.value) : '') +
+      ' per dish',
+    treat:
+      r.cadence === 'weekly'
+        ? 'you enjoy one treat each week'
+        : 'you like an occasional treat',
+    want: 'you asked for ' + r.value,
+  };
+  return labels[r.field];
+}
+function rangeText(range) {
+  const band =
+    range.low === range.high
+      ? 'around ' + money(range.low)
+      : money(range.low) + '–' + money(range.high);
+  return (
+    'Across ' +
+    range.count +
+    ' ' +
+    range.label +
+    ' orders, your typical price per dish is ' +
+    band +
+    '.'
+  );
+}
+function contextualRules(preferences, constraints, ctx) {
+  const saved = cleanRules(preferences?.rules)
+    .filter((r) => current(r, ctx))
+    .sort((a, b) => specific(a) - specific(b));
+  const session = cleanRules(constraints?.rules)
+    .filter((r) => current(r, ctx))
+    .sort((a, b) => specific(a) - specific(b));
+  // For scalar settings, a more specific statement or an explicit current request takes precedence.
+  const ordered = [...saved, ...session];
+  const effective = ordered.filter(
+    (r) =>
+      !['budget', 'usualBudget', 'spice', 'treat'].includes(r.field) ||
+      last(ordered, r.field) === r,
+  );
+  return { saved, session, effective };
+}
+function rank(input, options = {}) {
+  const {
+    menu = [],
+    preferences = {},
+    orders = [],
+    context = {},
+    constraints = {},
+  } = input;
+  const ctx = { day: context.day || 'Monday', slot: context.slot || 'lunch' };
+  const { saved, effective } = contextualRules(preferences, constraints, ctx);
+  const { evidence, range, occasional, taste } = historyProfile(
+    menu,
+    orders,
+    ctx,
+  );
+  const insights = saved.map(
+    (r) =>
+      (scoped(r)
+        ? 'For ' + scoped(r) + ', ' + ruleText(r)
+        : capitalize(ruleText(r))) + '.',
+  );
+  if (range) insights.push(rangeText(range));
+  if (taste) insights.push(taste);
+  if (occasional)
+    insights.push(
+      'Your confirmed ' +
+        ctx.day +
+        ' ' +
+        slotLabel[ctx.slot] +
+        ' orders typically cost more per dish than your ' +
+        slotLabel[ctx.slot] +
+        ' orders on other days.',
+    );
+  const slot = slotLabel[ctx.slot] || 'this time';
+  const treatRule = last(effective, 'treat');
+  const weekly = treatRule?.cadence === 'weekly';
+  const weekOf = serviceWeek(input.now);
+  const consumed =
+    input.consumedTreat ||
+    orders.find((o) => o.treat?.weekOf === weekOf)?.treat;
+  const paidTreat = consumed?.weekOf === weekOf ? consumed : null;
+  const hasWeeklyRule = cleanRules(preferences?.rules).some(
+    (r) => r.field === 'treat' && r.cadence === 'weekly',
+  );
+  const treat =
+    Boolean(treatRule || occasional) && !(hasWeeklyRule && paidTreat);
+  if (hasWeeklyRule && paidTreat) {
+    const consumedDish = menu.find((d) => d.id === paidTreat.dishId);
+    if (consumedDish)
+      insights.push(
+        'Your confirmed ' +
+          consumedDish.name +
+          ' counted as this week’s treat.',
+      );
+  }
+  const cap = last(effective, 'budget');
+  const budgetTarget = last(effective, 'usualBudget')?.value ?? range?.median;
+  const spice = last(effective, 'spice')?.value;
+  const likes = valueRules(effective, 'like');
+  const starters = starterPicks[ctx.slot] || [];
+  const ranked = [];
+  for (const dish of menu) {
+    if (
+      hasWeeklyRule &&
+      paidTreat?.dishId === dish.id &&
+      !options.focus?.includes(dish.id) &&
+      !valueRules(effective, 'want').some((w) => termMatches(dish, w.value))
+    )
+      continue;
+    if (!hardMatch(dish, effective)) continue;
+    if (options.focus?.length && !options.focus.includes(dish.id)) continue;
+    let score = dish.slots.includes(ctx.slot) ? 5 : 0;
+    const starter = starters.indexOf(dish.id);
+    if (starter >= 0) score += (3 - starter) * 0.45;
+    const reasons = [];
+    const ingredients = list(dish.ingredients.slice(0, 2));
+    for (const l of likes)
+      if (termMatches(dish, l.value)) {
+        score += 6 + specific(l);
+        reasons.push(tasteReason(dish, l.value));
+      }
+    if (spice) {
+      const rightHeat =
+        spice === 'mild'
+          ? dish.spice <= 1
+          : spice === 'medium'
+            ? dish.spice === 2
+            : dish.spice >= 2;
+      // An explicit mild request is stricter than an inferred taste or a time-of-day match.
+      if (!rightHeat && spice === 'mild') continue;
+      score += rightHeat ? 6 : -7;
+      if (rightHeat)
+        reasons.push(capitalize(spice) + ' heat, with ' + ingredients + '.');
+    }
+    const direct = evidence.get('dish:' + dish.id) || 0;
+    const category = evidence.get('cat:' + dish.category) || 0;
+    const tagFit = Math.max(
+      0,
+      ...dish.tags.map((tag) => evidence.get('tag:' + tag) || 0),
+    );
+    score +=
+      Math.min(5, direct * 2) + Math.min(3, category) + Math.min(2, tagFit);
+    if (direct >= 0.5)
+      reasons.push('A previous pick of yours, made with ' + ingredients + '.');
+    else if (category >= 1)
+      reasons.push(
+        'You’ve ordered from ' + dish.category + ' at this time before.',
+      );
+    if (budgetTarget != null) {
+      const distance =
+        Math.abs(dish.price - budgetTarget) / Math.max(budgetTarget, 1);
+      score += Math.max(-2, 3.5 - distance * 8);
+      if (range && dish.price >= range.low && dish.price <= range.high)
+        reasons.push(
+          'Fits your usual price per dish for ' + range.label + ' orders.',
+        );
+    }
+    if (cap)
+      reasons.unshift(
+        capitalize(ingredients) +
+          ', within your ' +
+          money(cap.value) +
+          ' limit.',
+      );
+    if (!reasons.length)
+      reasons.push(
+        dish.slots.includes(ctx.slot)
+          ? capitalize(ingredients) + ' make this a pick for ' + slot + '.'
+          : 'Made with ' + ingredients + '.',
+      );
+    ranked.push({ dish, score, reason: reasons[0] });
+  }
+  ranked.sort((a, b) =>
+    options.topic === 'cheapest'
+      ? a.dish.price - b.dish.price || b.score - a.score
+      : b.score - a.score,
+  );
+  const selected = ranked.slice(0, 3);
+  let treatOffer = null;
+  if (
+    treat &&
+    options.topic !== 'cheapest' &&
+    !options.focus?.length &&
+    selected.length >= 2
+  ) {
+    const contextual = ranked.filter((item) =>
+      item.dish.slots.includes(ctx.slot),
+    );
+    // The reference price stays stable when a one-order cap narrows the candidates.
+    const prices = menu
+      .filter((dish) => dish.slots.includes(ctx.slot))
+      .map((dish) => dish.price)
+      .sort((a, b) => a - b);
+    const usual =
+      budgetTarget ||
+      (prices.length ? percentile(prices, 0.5) : selected[0].dish.price);
+    const premiumThreshold = usual * 1.2;
+    const everyday = ranked.find((item) => item.dish.price < premiumThreshold);
+    const special = contextual
+      .filter((item) => item.dish.price >= premiumThreshold)
+      .sort((a, b) => b.dish.price - a.dish.price || b.score - a.score)[0];
+    if (special && everyday) {
+      const extra = ranked.find(
+        (item) => item !== special && item !== everyday,
+      );
+      const reason =
+        'A higher-priced option for your ' +
+        (scoped(treatRule || {}) || ctx.day + ' ' + slot) +
+        ' treat.';
+      selected.splice(
+        0,
+        selected.length,
+        everyday,
+        { ...special, reason },
+        ...(extra ? [extra] : []),
+      );
+      if (weekly)
+        treatOffer = {
+          dishId: special.dish.id,
+          weekOf,
+          day: ctx.day,
+          slot: ctx.slot,
+        };
+    }
+  }
+  const reasons = Object.fromEntries(
+    selected.map((s) => [s.dish.id, s.reason]),
+  );
+  return {
+    dishIds: selected.map((s) => s.dish.id),
+    reasons,
+    insights: [...new Set(insights)].slice(-12),
+    treatOffer,
+  };
+}
+export function recommend(input) {
+  return rank(input);
+}
+
+// Called against the server-side menu and profile when checkout is confirmed. Repeated
+// browsing, cart changes and cancelled confirmations cannot consume a weekly treat.
+export function confirmedTreat(input) {
+  const { treatOffer } = rank(input);
+  if (
+    !treatOffer ||
+    !input.items?.some((i) => i.dishId === treatOffer.dishId && i.quantity > 0)
+  )
+    return null;
+  return treatOffer;
+}
+
+function detail(d, topic) {
+  const lead = d.name + ' (' + money(d.price) + ')';
+  switch (topic) {
+    case 'allergens':
+      return (
+        lead +
+        (d.allergens.length
+          ? ' lists ' + list(d.allergens) + ' as allergens.'
+          : ' has no allergens listed in the menu.') +
+        ' Ingredients include ' +
+        list(d.ingredients) +
+        '.'
+      );
+    case 'ingredients':
+      return lead + ' contains ' + list(d.ingredients) + '.';
+    case 'spice':
+      return lead + ' has a spice rating of ' + d.spice + ' out of 3.';
+    case 'price':
+    case 'cheapest':
+      return d.name + ' costs ' + money(d.price) + '.';
+    default:
+      return lead + ' — ' + d.description;
+  }
+}
+export async function converse(input) {
+  const {
+    menu,
+    context = {},
+    text = '',
+    messages = [],
+    orders = [],
+    preferences = {},
+    constraints = {},
+    apiKey,
+  } = input;
+  const plan = await parseConversation({
+    apiKey,
+    text,
+    messages,
+    menu,
+    context,
+    preferences,
+    constraints,
+  });
+  const state = updateRules(preferences, constraints, plan.actions);
+  const info = rank(
+    {
+      menu,
+      orders,
+      context,
+      now: input.now,
+      consumedTreat: input.consumedTreat,
+      ...state,
+    },
+    { focus: plan.focus, topic: plan.topic },
+  );
+  const picks = info.dishIds.map((id) => menu.find((d) => d.id === id));
+  const changes = plan.actions.filter((a) => a.scope === 'saved');
+  let reply;
+  if (plan.intent === 'memory') {
+    reply = info.insights.length
+      ? info.insights.join(' ')
+      : 'I’m still getting to know you. Tell me a preference, or confirm a few orders and I’ll learn your usual price range for this time.';
+  } else if (['details', 'compare'].includes(plan.intent)) {
+    const referenced = plan.focus
+      .map((id) => menu.find((d) => d.id === id))
+      .filter(Boolean);
+    reply = referenced.length
+      ? referenced.map((d) => detail(d, plan.topic)).join(' ')
+      : 'Which menu dishes would you like me to look at? You can use their names or refer to a previous pick.';
+    if (referenced.length && !picks.length)
+      reply +=
+        ' These dishes don’t fit the preferences or limits for this order.';
+  } else if (plan.intent === 'other') {
+    reply =
+      'I can help you explore the menu, compare ingredients and prices, or remember what you enjoy. What are you in the mood for?';
+  } else if (!picks.length) {
+    reply =
+      'I couldn’t find a dish on this menu that fits all your current requests. Would you like to change the budget or try a different ingredient?';
+  } else {
+    const first = picks[0];
+    const occasion = [context.day, slotLabel[context.slot]]
+      .filter(Boolean)
+      .join(' ');
+    reply =
+      (plan.intent === 'greeting' ? 'Welcome! ' : '') +
+      'I’d pick ' +
+      first.name +
+      ' (' +
+      money(first.price) +
+      ')' +
+      (occasion ? ' for ' + occasion : '') +
+      '.';
+    const featured = picks.find((d) =>
+      info.reasons[d.id]?.includes('higher-priced option'),
+    );
+    if (featured)
+      reply +=
+        ' If you feel like a treat, ' +
+        featured.name +
+        ' is ' +
+        money(featured.price) +
+        '.';
+    else if (picks.length > 1)
+      reply +=
+        ' ' +
+        picks[1].name +
+        ' (' +
+        money(picks[1].price) +
+        ') is another option.';
+    if (
+      !orders.length &&
+      !state.preferences.rules.length &&
+      !state.constraints.rules.length &&
+      !messages.length
+    )
+      reply += ' What flavors or budget should I keep in mind?';
+  }
+  if (changes.length && plan.intent !== 'memory') {
+    const updated = changes
+      .filter((a) => a.op === 'set')
+      .slice(-2)
+      .map((a) => ruleText(a) + (scoped(a) ? ' for ' + scoped(a) : ''));
+    const ack = updated.length
+      ? 'I’ll remember that ' + list(updated) + '. '
+      : 'I’ve updated your saved preferences. ';
+    reply = ack + reply;
+  }
+  return { ...info, ...state, reply, provider: plan.provider };
+}

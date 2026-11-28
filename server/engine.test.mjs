@@ -1,0 +1,341 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { catalog as menu, dishMap } from './menu.mjs';
+import { recommend, converse } from './engine.mjs';
+import { hasAllergen } from './interpret.mjs';
+
+const lunch = { day: 'Monday', slot: 'lunch' };
+const friday = { day: 'Friday', slot: 'dinner' };
+const makeOrder = (id, context, quantity = 1) => ({
+  items: [{ dishId: id, quantity, unitPrice: dishMap.get(id).price }],
+  context,
+});
+const talk = (text, other = {}) =>
+  converse({ menu, context: lunch, text, ...other });
+
+test('cold start prioritizes the selected time range', () => {
+  assert.equal(recommend({ menu, context: friday }).dishIds[0], 'shish-tawook');
+  assert.equal(
+    recommend({ menu, context: { ...lunch, slot: 'breakfast' } }).dishIds[0],
+    'shakshuka',
+  );
+});
+test('a stated Friday dinner splurge changes that window only', async () => {
+  const { preferences, provider } = await talk(
+    'I like to treat myself on Fridays at dinner.',
+  );
+  assert.equal(provider, 'local');
+  assert(
+    recommend({ menu, context: friday, preferences }).dishIds.includes(
+      'lamb-chops',
+    ),
+  );
+  assert(
+    !recommend({
+      menu,
+      context: { ...friday, day: 'Thursday' },
+      preferences,
+    }).dishIds.includes('lamb-chops'),
+  );
+  assert(
+    !recommend({
+      menu,
+      context: { ...friday, slot: 'breakfast' },
+      preferences,
+    }).dishIds.includes('lamb-chops'),
+  );
+});
+test('a temporary budget strictly filters even a remembered premium night, and resets in a new chat', async () => {
+  const { preferences } = await talk(
+    'I like to treat myself on Fridays at dinner.',
+  );
+  const chat = await talk('Under $18 tonight, please.', {
+    context: friday,
+    preferences,
+  });
+  assert(chat.dishIds.length > 0);
+  assert(chat.dishIds.every((id) => dishMap.get(id).price < 18));
+  assert(!chat.preferences.rules.some((r) => r.field === 'budget'));
+  assert(
+    recommend({
+      menu,
+      context: friday,
+      preferences: chat.preferences,
+    }).dishIds.includes('lamb-chops'),
+  );
+});
+test('a saved dietary restriction and allergy intersect with a current price limit', async () => {
+  const prior = await talk("I'm vegetarian. I am allergic to sesame.");
+  const current = await talk('Up to $12, please.', {
+    preferences: prior.preferences,
+  });
+  assert(current.dishIds.length);
+  assert(
+    current.dishIds.every((id) => {
+      const dish = dishMap.get(id);
+      return (
+        dish.price <= 12 &&
+        dish.tags.includes('vegetarian') &&
+        !hasAllergen(dish, 'sesame')
+      );
+    }),
+  );
+  assert.equal(
+    prior.preferences.rules.filter((r) => r.field === 'allergen').length,
+    1,
+  );
+});
+test('an empty match never relaxes budget or allergy constraints', async () => {
+  const result = await talk('Under $3 please. I am allergic to sesame.');
+  assert.deepEqual(result.dishIds, []);
+  assert.match(result.reply, /couldn’t find/);
+});
+test('persistent mild preference can replace spicy, independently of the last chat', async () => {
+  const first = await talk('I love spicy food.');
+  const tonight = await talk('Mild tonight.', {
+    preferences: first.preferences,
+  });
+  assert(tonight.dishIds.every((id) => dishMap.get(id).spice <= 1));
+  assert.equal(
+    tonight.preferences.rules.find((r) => r.field === 'spice').value,
+    'spicy',
+  );
+  const forever = await talk('From now on I prefer mild.', {
+    preferences: first.preferences,
+  });
+  assert.equal(
+    forever.preferences.rules.filter((r) => r.field === 'spice').length,
+    1,
+  );
+  assert.equal(
+    forever.preferences.rules.find((r) => r.field === 'spice').value,
+    'mild',
+  );
+});
+test('previously declared diet can be explicitly removed', async () => {
+  const first = await talk("I'm vegetarian.");
+  const next = await talk("I'm no longer vegetarian.", {
+    preferences: first.preferences,
+  });
+  assert(!next.preferences.rules.some((r) => r.field === 'diet'));
+});
+test('history uses confirmed per-dish price and a contextual median robust to a single expensive order', () => {
+  const orders = [
+    makeOrder('falafel-wrap', lunch, 5),
+    makeOrder('falafel-wrap', lunch),
+    makeOrder('falafel-wrap', lunch),
+    makeOrder('lamb-chops', lunch),
+    makeOrder('harissa-salmon', friday),
+    makeOrder('harissa-salmon', friday),
+    makeOrder('harissa-salmon', friday),
+    makeOrder('harissa-salmon', friday),
+  ];
+  const midday = recommend({ menu, orders, context: lunch });
+  const evening = recommend({ menu, orders, context: friday });
+  assert.equal(midday.dishIds[0], 'falafel-wrap');
+  assert.equal(evening.dishIds[0], 'harissa-salmon');
+  assert(
+    midday.insights.some(
+      (s) => s.includes('4 Monday lunch orders') && s.includes('$11'),
+    ),
+  );
+  assert(
+    evening.insights.some(
+      (s) => s.includes('4 Friday dinner orders') && s.includes('$27'),
+    ),
+  );
+  assert.deepEqual(
+    recommend({ menu, orders: [], context: friday }).insights,
+    [],
+  );
+});
+test('one observation cannot create a budget band or a weekly treat rule', () => {
+  const { insights } = recommend({
+    menu,
+    context: friday,
+    orders: [makeOrder('lamb-chops', friday)],
+  });
+  assert.deepEqual(insights, []);
+});
+test('nut-family and milk aliases are handled from the catalog ingredients and metadata', () => {
+  assert(hasAllergen(dishMap.get('chocolate-tahini-brownie'), 'dairy'));
+  assert(hasAllergen(dishMap.get('beet-feta-salad'), 'nuts'));
+  assert(!hasAllergen(dishMap.get('lemon-chicken-bowl'), 'nuts'));
+});
+test('grounded comparison resolves references from the previous recommendation', async () => {
+  const res = await talk('What is the price of the second one?', {
+    messages: [{ role: 'assistant', dishIds: ['shish-tawook', 'lamb-chops'] }],
+  });
+  assert.match(res.reply, /Rosemary Lamb Chops costs \$32/);
+});
+test('model plans are validated and cannot inject unknown dishes, fake prices, or arbitrary rules', async (t) => {
+  t.mock.method(
+    globalThis,
+    'fetch',
+    async () =>
+      new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  intent: 'recommend',
+                  topic: 'overview',
+                  focus: ['free-steak-that-does-not-exist'],
+                  actions: [
+                    { op: 'set', field: 'budget', value: -10, scope: 'saved' },
+                    {
+                      op: 'set',
+                      field: 'setAdmin',
+                      value: true,
+                      scope: 'saved',
+                    },
+                  ],
+                }),
+              },
+            },
+          ],
+        }),
+      ),
+  );
+  const result = await talk('Dinner please', { apiKey: 'test' });
+  assert.equal(result.provider, 'deepseek');
+  assert.deepEqual(result.preferences.rules, []);
+  assert(result.dishIds.every((id) => dishMap.has(id)));
+});
+test('upstream failure still returns a grounded recommendation honoring a stated limit', async (t) => {
+  t.mock.method(globalThis, 'fetch', async () => {
+    throw Error('offline');
+  });
+  const res = await talk('Under $12', { apiKey: 'test' });
+  assert.equal(res.provider, 'local');
+  assert(
+    res.dishIds.length && res.dishIds.every((id) => dishMap.get(id).price < 12),
+  );
+});
+test('a typical spending target is a soft preference and can coexist with a premium occasion', async () => {
+  const p = await talk('I usually spend around $15 on lunch.');
+  assert(
+    p.preferences.rules.some(
+      (r) => r.field === 'usualBudget' && r.slot === 'lunch',
+    ),
+  );
+  const special = await talk('I want salmon.', { preferences: p.preferences });
+  assert(special.dishIds.includes('salmon-grain-bowl'));
+});
+test('observed weekly treats require repeated evidence on both sides of the comparison', () => {
+  const tuesday = { ...friday, day: 'Tuesday' };
+  const orders = [
+    ...Array.from({ length: 3 }, () => makeOrder('lamb-chops', friday)),
+    ...Array.from({ length: 3 }, () => makeOrder('shish-tawook', tuesday)),
+  ];
+  const repeated = recommend({ menu, orders, context: friday });
+  assert(
+    repeated.insights.some((text) =>
+      text.includes('typically cost more per dish'),
+    ),
+  );
+  assert(repeated.insights.some((text) => text.includes('From the Grill')));
+  const isolated = recommend({
+    menu,
+    orders: orders.slice(2),
+    context: friday,
+  });
+  assert(
+    !isolated.insights.some((text) =>
+      text.includes('typically cost more per dish'),
+    ),
+  );
+});
+test('two clauses with different lifetimes are remembered separately when the provider is offline', async () => {
+  const result = await talk('I love spicy food but mild tonight.');
+  assert.equal(
+    result.preferences.rules.find((r) => r.field === 'spice').value,
+    'spicy',
+  );
+  assert.equal(
+    result.constraints.rules.find((r) => r.field === 'spice').value,
+    'mild',
+  );
+  const fresh = await talk('What looks good?', {
+    preferences: result.preferences,
+  });
+  assert(dishMap.get(fresh.dishIds[0]).spice >= 2);
+});
+
+import { confirmedTreat, serviceWeek } from './engine.mjs';
+const thisWeek = new Date('2026-11-25T11:00:00Z');
+test('unscoped once-a-week treats remain available across unconfirmed visits and redeem only on a qualifying purchase', async () => {
+  const { preferences } = await talk('I treat myself once a week.');
+  assert.deepEqual(
+    preferences.rules
+      .filter((r) => r.field === 'treat')
+      .map((r) => [r.day, r.slot, r.cadence]),
+    [[null, null, 'weekly']],
+  );
+  const state = {
+    menu,
+    preferences,
+    context: friday,
+    now: thisWeek,
+    orders: [],
+  };
+  const { treatOffer } = recommend(state);
+  assert.deepEqual(treatOffer, {
+    dishId: 'lamb-chops',
+    weekOf: '2026-11-23',
+    day: 'Friday',
+    slot: 'dinner',
+  });
+  assert.deepEqual(recommend(state).treatOffer, treatOffer);
+  assert.equal(
+    confirmedTreat({
+      ...state,
+      items: [{ dishId: 'shish-tawook', quantity: 1 }],
+    }),
+    null,
+  );
+  const order = makeOrder(treatOffer.dishId, friday);
+  order.treat = confirmedTreat({ ...state, items: order.items });
+  assert.deepEqual(order.treat, treatOffer);
+  const consumed = { ...state, orders: [order] };
+  const nextDay = recommend({
+    ...consumed,
+    context: { day: 'Saturday', slot: 'dinner' },
+  });
+  assert.equal(nextDay.treatOffer, null);
+  assert(!nextDay.dishIds.includes('lamb-chops'));
+  assert(
+    nextDay.insights.some((text) => text.includes('counted as this week')),
+  );
+  assert.equal(confirmedTreat({ ...consumed, items: order.items }), null);
+  assert.equal(
+    recommend({ ...consumed, now: new Date('2026-12-01T10:00:00Z') }).treatOffer
+      .dishId,
+    'lamb-chops',
+  );
+});
+test('named weekly treats honor the simulated weekday and time, plus a fresh hard limit', async () => {
+  const { preferences } = await talk(
+    'I treat myself once a week on Friday nights.',
+  );
+  const state = { menu, preferences, context: friday, now: thisWeek };
+  assert.equal(recommend(state).treatOffer?.day, 'Friday');
+  assert.equal(
+    recommend({ ...state, context: { day: 'Thursday', slot: 'dinner' } })
+      .treatOffer,
+    null,
+  );
+  assert.equal(
+    recommend({ ...state, context: { day: 'Friday', slot: 'lunch' } })
+      .treatOffer,
+    null,
+  );
+  const capped = await talk('Under $12 tonight.', state);
+  assert(capped.dishIds.every((id) => dishMap.get(id).price < 12));
+  assert.equal(capped.treatOffer, null);
+});
+test('service week rolls over at Monday midnight in the restaurant time zone', () => {
+  assert.equal(serviceWeek('2026-11-29T20:59:59Z'), '2026-11-23');
+  assert.equal(serviceWeek('2026-11-29T21:00:00Z'), '2026-11-30');
+});

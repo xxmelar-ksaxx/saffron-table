@@ -1,0 +1,204 @@
+import assert from 'node:assert/strict';
+import {test} from 'node:test';
+import {once} from 'node:events';
+import {randomUUID} from 'node:crypto';
+import {MongoClient} from 'mongodb';
+import {config} from '../server/config.mjs';
+import {createApp} from '../server/app.mjs';
+
+// Run against the configured deployment in unique short-lived test collections.
+export async function fixture({deepseek = false} = {}) {
+  const mongo = new MongoClient(config.uri, {serverSelectionTimeoutMS: 8000});
+  await mongo.connect();
+  const database = mongo.db(config.database),
+    prefix = 'qa_' + randomUUID().replaceAll('-', '') + '_';
+  const collections = new Set();
+  const isolated = {
+    collection(name) {
+      const scoped = prefix + name;
+      collections.add(scoped);
+      return database.collection(scoped);
+    },
+    command: (cmd) => database.command(cmd),
+  };
+  let server;
+  async function close() {
+    if (server) await new Promise((resolve) => server.close(resolve));
+    try {
+      for (const name of collections) {
+        try {
+          await database.collection(name).drop();
+        } catch (e) {
+          if (e.code !== 26) throw e;
+        }
+      }
+    } finally {
+      await mongo.close();
+    }
+  }
+  try {
+    const app = await createApp({
+      db: isolated,
+      config: {...config, apiKey: deepseek ? config.apiKey : null},
+    });
+    server = app.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    return {url: 'http://127.0.0.1:' + server.address().port, close};
+  } catch (e) {
+    await close();
+    throw e;
+  }
+}
+function browser(base) {
+  let cookie = '';
+  return async (path, data) => {
+    const res = await fetch(base + '/api/' + path, {
+      method: data ? 'POST' : 'GET',
+      headers: {'content-type': 'application/json', cookie},
+      body: data ? JSON.stringify(data) : undefined,
+    });
+    if (res.headers.has('set-cookie'))
+      cookie = res.headers.get('set-cookie').split(';')[0];
+    return {status: res.status, ...(await res.json())};
+  };
+}
+if (process.env.RUN_API_INTEGRATION === '1')
+  test('MongoDB end-to-end: identity, scoped memory, order retries, isolation and admin totals', async (t) => {
+    const f = await fixture({deepseek: process.env.CHECK_DEEPSEEK === '1'});
+    t.after(f.close);
+    const a = browser(f.url),
+      b = browser(f.url),
+      admin = browser(f.url);
+    const context = {day: 'Friday', slot: 'dinner'},
+      other = {day: 'Tuesday', slot: 'lunch'};
+    assert.equal((await a('orders')).status, 401);
+    const email = 'diner-one@example.test';
+    assert.equal(
+      (await a('login', {name: 'Ava', email: email.toUpperCase()})).user.email,
+      email,
+    );
+    assert.equal((await a('admin')).status, 403);
+    const initial = await a('recommend', {context});
+    const catalog = (await a('menu')).menu;
+    const first = catalog.find((d) => d.id === initial.dishIds[0]);
+    const details = await a('chat', {
+      context,
+      text: 'What ingredients are in the first dish you showed me?',
+    });
+    assert.ok(
+      details.reply.includes(first.name) &&
+        details.reply.includes(first.ingredients[0]),
+    );
+    await a('chat/new', {});
+    const payload = {
+      context,
+      requestId: randomUUID(),
+      items: [{dishId: 'lamb-chops', quantity: 2, unitPrice: 0}],
+    };
+    const [x, y] = await Promise.all([
+      a('orders', payload),
+      a('orders', payload),
+    ]);
+    assert.deepEqual([x.status, y.status].sort(), [200, 201]);
+    assert.equal(x.order.total, 64);
+    assert.equal(x.order.id, y.order.id);
+    assert.equal(
+      (
+        await a('orders', {
+          ...payload,
+          items: [{dishId: 'hummus', quantity: 1}],
+        })
+      ).status,
+      409,
+    );
+    await a('orders', {...payload, requestId: randomUUID()});
+    for (let i = 0; i < 3; i++)
+      await a('orders', {
+        context: other,
+        requestId: randomUUID(),
+        items: [{dishId: 'falafel-wrap', quantity: 1}],
+      });
+    const dinner = await a('recommend', {context}),
+      lunch = await a('recommend', {context: other});
+    assert.ok(dinner.memorySummary.some((s) => s.includes('$32')));
+    assert.ok(lunch.memorySummary.some((s) => s.includes('$11')));
+    assert.notDeepEqual(dinner.dishIds, lunch.dishIds);
+    const response = await a('chat', {
+      context,
+      text: 'I am vegetarian. Please remember that.',
+    });
+    assert.equal(response.status, 200);
+    if (process.env.CHECK_DEEPSEEK === '1')
+      assert.equal(response.provider, 'deepseek');
+    await a('chat/new', {});
+    const {menu} = await a('menu');
+    const fresh = await a('recommend', {context});
+    assert.ok(fresh.memorySummary.some((s) => /vegetarian/i.test(s)));
+    assert.ok(
+      fresh.dishIds.length &&
+        fresh.dishIds.every((id) =>
+          menu.find((d) => d.id === id).tags.includes('vegetarian'),
+        ),
+    );
+    await a('logout', {});
+    assert.equal((await a('orders')).status, 401);
+    await b('login', {name: 'Ben', email: 'diner-two@example.test'});
+    assert.deepEqual((await b('orders')).orders, []);
+    assert.deepEqual((await b('recommend', {context})).memorySummary, []);
+    await a('login', {name: 'Ava', email});
+    assert.equal((await a('orders')).orders.length, 5);
+    await admin('login', {name: 'Admin', email: 'admin@email.com'});
+    const totals = await admin('admin');
+    assert.equal(totals.orderCount, 5);
+    assert.equal(totals.revenue, 161);
+    assert.equal(totals.topDishes[0].dishId, 'lamb-chops');
+  });
+
+if (process.env.RUN_API_INTEGRATION === '1')
+  test('concurrent weekly treats, expiry of one-order limits and history-based suppression', async (t) => {
+    const f = await fixture();
+    t.after(f.close);
+    const diner = browser(f.url),
+      context = {day: 'Friday', slot: 'dinner'};
+    await diner('login', {name: 'Taylor', email: 'taylor@example.test'});
+    const special = await diner('chat', {
+      context,
+      text: 'I like to treat myself once a week on Friday nights.',
+    });
+    assert.equal(special.status, 200);
+    const upgrade = special.dishIds.find((id) =>
+      /higher-priced/.test(special.reasons[id]),
+    );
+    assert.ok(upgrade, 'Should offer a weekly premium pick');
+    const place = () =>
+      diner('orders', {
+        context,
+        items: [{dishId: upgrade, quantity: 1}],
+        requestId: randomUUID(),
+      });
+    const responses = await Promise.all([place(), place()]);
+    assert.ok(responses.every((x) => x.status === 201));
+    assert.equal(responses.filter((x) => x.order.treat).length, 1);
+    const after = await diner('recommend', {context});
+    assert.ok(
+      !Object.values(after.reasons).some((s) => s.includes('higher-priced')),
+    );
+    const limited = await diner('chat', {
+      context,
+      text: 'Keep it under $10 tonight.',
+    });
+    const {menu} = await diner('menu');
+    assert.ok(
+      limited.dishIds.length &&
+        limited.dishIds.every((id) => menu.find((d) => d.id === id).price < 10),
+    );
+    await diner('orders', {
+      context,
+      items: [{dishId: limited.dishIds[0], quantity: 1}],
+      requestId: randomUUID(),
+    });
+    const nextOrder = await diner('recommend', {context});
+    assert.ok(
+      nextOrder.dishIds.some((id) => menu.find((d) => d.id === id).price >= 10),
+    );
+  });
