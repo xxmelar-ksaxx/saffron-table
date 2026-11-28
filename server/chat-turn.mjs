@@ -2,6 +2,46 @@ import {createHash, randomUUID} from 'node:crypto';
 import {dishMap} from './menu.mjs';
 import {HttpError} from './orders.mjs';
 
+// The transcript belongs to the chat. An offer or a one-order request belongs
+// to the uninterrupted ordering context in which the diner made it.
+export function conversationWindow(chat, context, orderAnchor) {
+  const messages = chat?.messages || [];
+  const sameMeal =
+    chat?.contextKey === context.day + '/' + context.slot &&
+    (chat.orderAnchor ?? null) === orderAnchor;
+  const boundary = sameMeal
+    ? messages.findLastIndex(
+        (m) =>
+          m.context?.day !== context.day ||
+          m.context?.slot !== context.slot ||
+          (m.orderAnchor ?? null) !== orderAnchor,
+      )
+    : messages.length - 1;
+  let earlierBriefs = chat?.earlierBriefs || [];
+  if (!sameMeal && chat?.brief && messages.at(-1)?.context) {
+    earlierBriefs = [
+      ...earlierBriefs,
+      {context: messages.at(-1).context, text: chat.brief},
+    ].slice(-8);
+  }
+  return {
+    messages: messages.slice(boundary + 1),
+    conversation: {
+      brief: sameMeal ? (chat?.brief ?? null) : null,
+      earlierBriefs,
+      earlierTurns: messages
+        .slice(0, boundary + 1)
+        .map(({role, text, context, dishIds, offerDishId}) => ({
+          role,
+          text,
+          context,
+          dishIds,
+          offerDishId,
+        })),
+    },
+  };
+}
+
 export function chatRequest(body, context) {
   const text = typeof body.text === 'string' ? body.text.trim() : '';
   if (!text || text.length > 1600)

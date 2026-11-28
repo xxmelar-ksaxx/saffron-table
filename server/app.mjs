@@ -10,7 +10,12 @@ import {
   validContext,
 } from './menu.mjs';
 import {confirmedTreat, converse, recommend} from './engine.mjs';
-import {chatRequest, replayTurn, replyView} from './chat-turn.mjs';
+import {
+  chatRequest,
+  conversationWindow,
+  replayTurn,
+  replyView,
+} from './chat-turn.mjs';
 import {orderDraft, orderView, sameDraft, HttpError} from './orders.mjs';
 
 const cookieName = 'saffron_session';
@@ -232,28 +237,11 @@ export async function createApp({db, config}) {
     const orderAnchor = history[0]?.id ?? null;
     const replay = replayTurn(user, request, orderAnchor);
     if (replay) return res.json(replay);
-    const sameOrder =
-      user.chat?.contextKey === contextKey &&
-      (user.chat.orderAnchor ?? null) === orderAnchor;
-    const lastMessages = [];
-    // Send only the uninterrupted current ordering context, so a previous order's
-    // one-time limit cannot re-enter a fresh meal through the model transcript.
-    if (sameOrder) {
-      for (
-        let i = messages.length - 1;
-        i >= 0 && lastMessages.length < 8;
-        i--
-      ) {
-        const m = messages[i];
-        if (
-          m.context?.day !== context.day ||
-          m.context?.slot !== context.slot ||
-          (m.orderAnchor ?? null) !== orderAnchor
-        )
-          break;
-        lastMessages.unshift(m);
-      }
-    }
+    const {messages: lastMessages, conversation} = conversationWindow(
+      user.chat,
+      context,
+      orderAnchor,
+    );
     const input = memoryInput(user, history, context);
     // A diner can refer to opening picks or to cards still visible from an
     // earlier time selection. Preserve their display order without replaying
@@ -261,9 +249,7 @@ export async function createApp({db, config}) {
     const cardIds =
       request.displayed ?? (!messages.length ? recommend(input).dishIds : []);
     const priorCards =
-      lastMessages
-        .slice(-5)
-        .findLast((m) => m.role === 'assistant' && m.dishIds?.length)
+      lastMessages.findLast((m) => m.role === 'assistant' && m.dishIds?.length)
         ?.dishIds || [];
     if (
       cardIds.length &&
@@ -281,6 +267,7 @@ export async function createApp({db, config}) {
     const result = await converse({
       ...input,
       messages: lastMessages,
+      conversation,
       bagItems,
       text,
       apiKey: config.apiKey,
@@ -320,6 +307,8 @@ export async function createApp({db, config}) {
           chat: {
             messages: updated,
             constraints: result.constraints,
+            brief: result.brief ?? conversation.brief,
+            earlierBriefs: conversation.earlierBriefs,
             contextKey,
             orderAnchor,
           },

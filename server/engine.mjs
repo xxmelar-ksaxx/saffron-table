@@ -7,7 +7,7 @@ import {
   refersToOffer,
   validAction,
 } from './interpret.mjs';
-import { chooseRecommendation } from './speaker.mjs';
+import { answerMenuQuestion } from './speaker.mjs';
 
 const money = (n) =>
   new Intl.NumberFormat('en-US', {
@@ -88,10 +88,13 @@ function applyAction(rules, a) {
   }
   return kept.slice(-120);
 }
-function updateRules(preferences, constraints, actions) {
+function updateRules(preferences, constraints, actions, replaceOfflineWant) {
   let saved = cleanRules(preferences?.rules),
     session = cleanRules(constraints?.rules);
-  if (actions.some((a) => a.field === 'want' && a.op === 'set'))
+  if (
+    replaceOfflineWant &&
+    actions.some((a) => a.field === 'want' && a.op === 'set')
+  )
     session = session.filter((r) => r.field !== 'want');
   for (const action of actions) {
     const a = validAction(action);
@@ -179,7 +182,7 @@ function hardMatch(dish, rules) {
       case 'avoid':
         return !termMatches(dish, r.value);
       case 'want':
-        return termMatches(dish, r.value);
+        return r.match === 'semantic' || termMatches(dish, r.value);
       case 'budget':
         return r.exclusive ? dish.price < r.value : dish.price <= r.value;
       default:
@@ -370,7 +373,7 @@ function rangeText(range) {
     '.'
   );
 }
-function contextualRules(preferences, constraints, ctx) {
+function contextualRules(preferences, constraints, ctx, menu) {
   const saved = cleanRules(preferences?.rules)
     .filter((r) => current(r, ctx))
     .sort((a, b) => specific(a) - specific(b));
@@ -378,7 +381,18 @@ function contextualRules(preferences, constraints, ctx) {
     .filter((r) => current(r, ctx))
     .sort((a, b) => specific(a) - specific(b));
   // For scalar settings, a more specific statement or an explicit current request takes precedence.
-  const ordered = [...saved, ...session];
+  const ordered = [...saved, ...session].map((rule) => {
+    if (rule.field !== 'want' || rule.match) return rule;
+    // Older profiles stored texture, occasion, and ingredient requests in one
+    // field. Only a concrete food reference is an exact filter. An untagged
+    // dish can still meet a descriptive request through its ingredients.
+    const concrete = menu.some((dish) =>
+      [dish.name, dish.category, ...dish.ingredients].some((food) =>
+        containsTerm(food, rule.value),
+      ),
+    );
+    return { ...rule, match: concrete ? 'literal' : 'semantic' };
+  });
   const effective = ordered.filter(
     (r) =>
       !['budget', 'usualBudget', 'spice', 'treat'].includes(r.field) ||
@@ -395,7 +409,12 @@ function rank(input, options = {}) {
     constraints = {},
   } = input;
   const ctx = { day: context.day || 'Monday', slot: context.slot || 'lunch' };
-  const { saved, effective } = contextualRules(preferences, constraints, ctx);
+  const { saved, effective } = contextualRules(
+    preferences,
+    constraints,
+    ctx,
+    menu,
+  );
   const { evidence, range, occasional, taste } = historyProfile(
     menu,
     orders,
@@ -462,7 +481,12 @@ function rank(input, options = {}) {
     let score = dish.slots.includes(ctx.slot) ? 5 : 0;
     const starter = starters.indexOf(dish.id);
     if (starter >= 0) score += (3 - starter) * 0.45;
-    const reasons = wanted.map((rule) => tasteReason(dish, rule.value));
+    const matchingWants = wanted.filter((rule) =>
+      termMatches(dish, rule.value),
+    );
+    score +=
+      matchingWants.filter((rule) => rule.match === 'semantic').length * 4;
+    const reasons = matchingWants.map((rule) => tasteReason(dish, rule.value));
     const ingredients = list(dish.ingredients.slice(0, 2));
     for (const l of likes)
       if (termMatches(dish, l.value)) {
@@ -530,7 +554,9 @@ function rank(input, options = {}) {
     item.dish.slots.includes(ctx.slot),
   );
   const candidates =
-    contextual.length && !options.focus?.length ? contextual : ranked;
+    contextual.length && !options.focus?.length && !options.fullMenu
+      ? contextual
+      : ranked;
   candidates.sort((a, b) =>
     options.topic === 'cheapest'
       ? a.dish.price - b.dish.price || b.score - a.score
@@ -583,11 +609,15 @@ function rank(input, options = {}) {
         };
     }
   }
-  const reasons = Object.fromEntries(
-    selected.map((s) => [s.dish.id, s.reason]),
-  );
+  // The opening carousel has three places. A conversational menu search
+  // can examine every eligible dish, including those outside this daypart.
+  const initial = new Set(selected.map((s) => s.dish.id));
+  const results = options.fullMenu
+    ? [...selected, ...candidates.filter((s) => !initial.has(s.dish.id))]
+    : selected;
+  const reasons = Object.fromEntries(results.map((s) => [s.dish.id, s.reason]));
   return {
-    dishIds: selected.map((s) => s.dish.id),
+    dishIds: results.map((s) => s.dish.id),
     reasons,
     insights: [...new Set(insights)].slice(-12),
     treatOffer,
@@ -815,6 +845,7 @@ function respondToBag({
     });
     if (!dish) return askForDish(cards, menu);
     return validateAdd({
+      menu,
       dish,
       quantity: selection.quantity,
       bagItems,
@@ -920,6 +951,7 @@ function respondToBag({
   if (!dish) return askForDish(cards, menu);
   const quantity = requestedQuantity(text);
   return validateAdd({
+    menu,
     dish,
     quantity,
     bagItems,
@@ -939,6 +971,7 @@ function eligibleForOrder(dish, effective) {
   );
 }
 function validateAdd({
+  menu,
   dish,
   quantity,
   bagItems,
@@ -950,6 +983,7 @@ function validateAdd({
     state.preferences,
     state.constraints,
     context,
+    menu,
   ).effective;
   if (!eligibleForOrder(dish, effective))
     return {
@@ -997,7 +1031,12 @@ function modelContext(input) {
   const lastTurn = messages.findLast(
     (m) => m.role === 'assistant' && !m.displayOnly,
   );
-  const current = contextualRules(preferences, constraints, context).effective;
+  const current = contextualRules(
+    preferences,
+    constraints,
+    context,
+    menu,
+  ).effective;
   const ranked = recommend(input);
   return {
     activeOfferId: focalOffer(lastTurn, menu),
@@ -1033,6 +1072,7 @@ export async function converse(input) {
     constraints,
     bagItems,
     ordering: apiKey ? modelContext(input) : undefined,
+    conversation: input.conversation,
   });
   const bagTurn = [
     'accept',
@@ -1045,17 +1085,36 @@ export async function converse(input) {
     preferences,
     constraints,
     bagTurn ? [] : plan.actions,
+    plan.provider === 'local',
   );
+  const menuQuestion =
+    plan.provider === 'deepseek' &&
+    [
+      'recommend',
+      'alternatives',
+      'details',
+      'compare',
+      'explain',
+      'recall',
+    ].includes(plan.intent);
+  const conversation = {
+    ...input.conversation,
+    brief: plan.brief ?? input.conversation?.brief ?? null,
+  };
   const daypart = mealConversation[context.slot] ?? mealConversation.lunch;
   const occasion = [context.day, daypart.occasion].filter(Boolean).join(' ');
+  // Moving on is a model decision grounded in the cards this diner actually
+  // saw. A fact question can still discuss any dish, including a former pick.
+  const shown = new Set(
+    messages
+      .filter((m) => m.role === 'assistant')
+      .flatMap((m) => m.dishIds ?? []),
+  );
+  plan.dismissedDishIds = plan.dismissedDishIds.filter((id) => shown.has(id));
   const exclude =
-    plan.intent === 'alternatives'
-      ? new Set(
-          messages
-            .filter((m) => m.role === 'assistant')
-            .flatMap((m) => m.dishIds ?? []),
-        )
-      : null;
+    plan.intent === 'alternatives' && !plan.dismissedDishIds.length
+      ? shown
+      : new Set(plan.dismissedDishIds);
   const info = rank(
     {
       menu,
@@ -1065,7 +1124,12 @@ export async function converse(input) {
       consumedTreat: input.consumedTreat,
       ...state,
     },
-    { focus: plan.focus, topic: plan.topic, exclude },
+    {
+      focus: menuQuestion ? [] : plan.focus,
+      topic: plan.topic,
+      exclude,
+      fullMenu: menuQuestion,
+    },
   );
   let picks = info.dishIds.map((id) => menu.find((d) => d.id === id));
   const changes = plan.actions.filter((a) => a.scope === 'saved');
@@ -1073,7 +1137,45 @@ export async function converse(input) {
     offerDishId = null,
     bagAction = null,
     awaitingSelection = false;
-  if (bagTurn) {
+  let reasons = info.reasons;
+  if (menuQuestion) {
+    const { effective } = contextualRules(
+      state.preferences,
+      state.constraints,
+      context,
+      menu,
+    );
+    let eligible = picks;
+    if (
+      plan.topic === 'cheapest' &&
+      ['recommend', 'alternatives'].includes(plan.intent) &&
+      !effective.some((r) => r.field === 'want' && r.match === 'semantic')
+    ) {
+      const options = plan.focus.length
+        ? picks.filter((d) => plan.focus.includes(d.id))
+        : picks;
+      const inSlot = options.filter((d) => d.slots.includes(context.slot));
+      const candidates = inSlot.length ? inSlot : options;
+      const lowest = Math.min(...candidates.map((d) => d.price));
+      eligible = candidates.filter((d) => d.price === lowest);
+    }
+    const answer = await answerMenuQuestion({
+      apiKey,
+      text,
+      messages,
+      context,
+      conversation,
+      plan,
+      menu,
+      eligible,
+      info,
+      rules: effective,
+    });
+    reply = answer.reply;
+    picks = answer.picks;
+    offerDishId = answer.offerDishId;
+    reasons = { ...reasons, ...answer.reasons };
+  } else if (bagTurn) {
     picks = [];
     const response = respondToBag({
       plan,
@@ -1099,6 +1201,9 @@ export async function converse(input) {
   } else if (plan.intent === 'thanks' || plan.intent === 'goodbye') {
     picks = [];
     reply = plan.intent === 'goodbye' ? 'Take care!' : 'You’re welcome!';
+  } else if (plan.intent === 'update_memory') {
+    picks = [];
+    reply = changes.length ? '' : 'What would you like me to remember?';
   } else if (plan.intent === 'memory') {
     picks = [];
     reply = info.insights.length
@@ -1148,27 +1253,12 @@ export async function converse(input) {
       ? 'I’ve shown you the options that fit. Would you like to compare any of them?'
       : 'I couldn’t find a dish that fits all your requests. Is there a different dish or price range you’d like me to check?';
   } else {
-    let introduction;
-    if (
-      plan.provider === 'deepseek' &&
-      ['recommend', 'alternatives'].includes(plan.intent)
-    ) {
-      ({ picks, introduction } = await chooseRecommendation({
-        apiKey,
-        text,
-        messages,
-        context,
-        occasion,
-        plan,
-        picks,
-        info,
-      }));
-    }
     const first = picks[0];
     const { effective } = contextualRules(
       state.preferences,
       state.constraints,
       context,
+      menu,
     );
     const cap = last(effective, 'budget');
     const diet = last(effective, 'diet');
@@ -1243,16 +1333,6 @@ export async function converse(input) {
     const featured = picks.find((d) =>
       info.reasons[d.id]?.includes('higher-priced option'),
     );
-    if (
-      introduction &&
-      first.slots.includes(context.slot) &&
-      !cap &&
-      !diet &&
-      plan.topic !== 'cheapest' &&
-      !featured
-    ) {
-      reply = introduction + ' ' + first.description;
-    }
     if (!featured || featured.id === first.id) offerDishId = first.id;
     if (featured && featured.id !== first.id)
       reply +=
@@ -1270,7 +1350,7 @@ export async function converse(input) {
     const ack = updated.length
       ? 'I’ll remember that ' + list(updated) + '. '
       : 'I’ve updated your saved preferences. ';
-    reply = ack + reply;
+    reply = (ack + reply).trim();
   }
   const dishIds = picks.map((dish) => dish.id);
   return {
@@ -1278,11 +1358,12 @@ export async function converse(input) {
     ...state,
     reply,
     provider: plan.provider,
+    brief: conversation.brief,
     offerDishId,
     bagAction,
     awaitingSelection,
     dishIds,
-    reasons: Object.fromEntries(dishIds.map((id) => [id, info.reasons[id]])),
+    reasons: Object.fromEntries(dishIds.map((id) => [id, reasons[id]])),
     treatOffer: dishIds.includes(info.treatOffer?.dishId)
       ? info.treatOffer
       : null,

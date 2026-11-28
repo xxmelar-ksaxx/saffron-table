@@ -169,39 +169,29 @@ test('grounded comparison resolves references from the previous recommendation',
   assert.match(res.reply, /Rosemary Lamb Chops costs \$32/);
 });
 test('model plans are validated and cannot inject unknown dishes, fake prices, or arbitrary rules', async (t) => {
-  t.mock.method(
-    globalThis,
-    'fetch',
-    async () =>
-      new Response(
-        JSON.stringify({
-          choices: [
-            {
-              message: {
-                content: JSON.stringify({
-                  intent: 'recommend',
-                  topic: 'overview',
-                  focus: ['free-steak-that-does-not-exist'],
-                  recommendation: {
-                    dishId: 'lemon-chicken-bowl',
-                    introduction: 'How about {dish} for {price}?',
-                  },
-                  actions: [
-                    { op: 'set', field: 'budget', value: -10, scope: 'saved' },
-                    {
-                      op: 'set',
-                      field: 'setAdmin',
-                      value: true,
-                      scope: 'saved',
-                    },
-                  ],
-                }),
-              },
-            },
-          ],
-        }),
-      ),
-  );
+  t.mock.method(globalThis, 'fetch', async (_url, request) => {
+    const payload = JSON.parse(JSON.parse(request.body).messages[1].content);
+    const plan = {
+      intent: 'recommend',
+      brief: 'Diner is choosing dinner.',
+      topic: 'overview',
+      focus: ['free-steak-that-does-not-exist'],
+      actions: [
+        { op: 'set', field: 'budget', value: -10, scope: 'saved' },
+        { op: 'set', field: 'setAdmin', value: true, scope: 'saved' },
+      ],
+    };
+    const answer = {
+      reply:
+        'How about {dish:lemon-chicken-bowl} for {price:lemon-chicken-bowl}?',
+      dishIds: ['lemon-chicken-bowl'],
+      offerDishId: 'lemon-chicken-bowl',
+    };
+    const value = payload.question ? answer : plan;
+    return Response.json({
+      choices: [{ message: { content: JSON.stringify(value) } }],
+    });
+  });
   const result = await talk('Dinner please', { apiKey: 'test' });
   assert.equal(result.provider, 'deepseek');
   assert.deepEqual(result.preferences.rules, []);
@@ -740,6 +730,7 @@ test('the provider can interpret an indirect acceptance but cannot nominate an u
               message: {
                 content: JSON.stringify({
                   intent: 'accept',
+                  brief: 'Diner accepted the chicken recommendation.',
                   selection: {
                     source: 'offer',
                     dishId: 'shish-tawook',
@@ -798,7 +789,15 @@ test('DeepSeek decides the meaning of a short answer and sends only the selected
     assert.ok(payload.rankedCandidates.length);
     return Response.json({
       choices: [
-        { message: { content: JSON.stringify({ ...decision, actions: [] }) } },
+        {
+          message: {
+            content: JSON.stringify({
+              ...decision,
+              brief: 'Diner is considering the bag.',
+              actions: [],
+            }),
+          },
+        },
       ],
     });
   });
@@ -839,6 +838,7 @@ test('model selections are grounded and validated independently of conversationa
           message: {
             content: JSON.stringify({
               intent: 'accept',
+              brief: 'Diner is choosing a dish.',
               selection,
               actions: [],
             }),
@@ -912,4 +912,198 @@ test('model selections are grounded and validated independently of conversationa
     (await choose(offer, { messages: [...messages, stale] })).bagAction,
     null,
   );
+});
+
+test('discovery carries the whole guest brief into an eligible full-menu search after an abstract refinement', async (t) => {
+  const early =
+    'Something light, please. ' + 'Earlier in this conversation. '.repeat(25);
+  const messages = [
+    { role: 'user', text: early },
+    ...Array.from({ length: 8 }, (_, i) => ({
+      role: i % 2 ? 'user' : 'assistant',
+      text: 'Another menu detail.',
+    })),
+  ];
+  const brief = 'A light lunch under $20 with a substantial protein source.';
+  const previous = {
+    brief: 'A light lunch for today.',
+    earlierTurns: [],
+    earlierBriefs: [],
+  };
+  let plannerSeen = false,
+    menuSeen = false;
+  t.mock.method(globalThis, 'fetch', async (_url, request) => {
+    const payload = JSON.parse(JSON.parse(request.body).messages[1].content);
+    assert.equal(payload.history[0].text, early);
+    let value;
+    if (payload.question) {
+      menuSeen = true;
+      assert.ok(payload.eligibleDishIds.length > 3);
+      assert.ok(
+        payload.eligibleDishIds.includes('shish-tawook'),
+        'Dishes outside the daypart remain searchable',
+      );
+      assert.ok(
+        payload.eligibleDishIds.includes('chicken-caesar'),
+        'A prior light request cannot lock the search to salads with a light tag',
+      );
+      assert.ok(
+        !payload.eligibleDishIds.includes('harissa-salmon'),
+        'Hard price limits stay in force',
+      );
+      assert.deepEqual(
+        payload.rules.filter((r) => r.field === 'want').map((r) => r.match),
+        ['semantic', 'semantic'],
+      );
+      assert.equal(payload.brief, brief);
+      value = {
+        reply:
+          'The {dish:chicken-caesar} has grilled {ingredient:chicken-caesar:chicken}.',
+        offerDishId: 'chicken-caesar',
+        dishIds: ['chicken-caesar'],
+      };
+    } else {
+      plannerSeen = true;
+      assert.equal(payload.conversation.brief, previous.brief);
+      value = {
+        intent: 'recommend',
+        brief,
+        actions: [
+          {
+            op: 'set',
+            scope: 'session',
+            field: 'want',
+            value: 'protein',
+            match: 'semantic',
+          },
+        ],
+      };
+    }
+    return Response.json({
+      choices: [{ message: { content: JSON.stringify(value) } }],
+    });
+  });
+  const result = await talk('i want a protain', {
+    messages,
+    conversation: previous,
+    apiKey: 'test',
+    constraints: {
+      rules: [
+        { field: 'want', value: 'light' },
+        { field: 'budget', value: 20, exclusive: true },
+      ],
+    },
+  });
+  assert.ok(plannerSeen && menuSeen);
+  assert.equal(result.brief, brief);
+  assert.deepEqual(result.dishIds, ['chicken-caesar']);
+  assert.match(result.reply, /chicken/i);
+  assert.deepEqual(result.preferences.rules, []);
+});
+
+test('a contradictory profile edit is resolved before publishing or losing a durable request', async (t) => {
+  const changes = [
+    { op: 'set', scope: 'saved', field: 'diet', value: 'vegetarian' },
+  ];
+  let attempts = 0;
+  t.mock.method(globalThis, 'fetch', async (_url, request) => {
+    const payload = JSON.parse(JSON.parse(request.body).messages[1].content);
+    attempts++;
+    if (attempts === 2) assert.ok(payload.correction);
+    return Response.json({
+      choices: [
+        {
+          message: {
+            content: JSON.stringify(
+              attempts === 1
+                ? { intent: 'other', actions: changes }
+                : {
+                    intent: 'update_memory',
+                    actions: changes,
+                    brief: 'Follows a vegetarian diet.',
+                  },
+            ),
+          },
+        },
+      ],
+    });
+  });
+  const reply = await talk('I am vegetarian. Please remember that.', {
+    apiKey: 'test',
+  });
+  assert.equal(attempts, 2);
+  assert.equal(reply.preferences.rules[0].value, 'vegetarian');
+  assert.equal(reply.brief, 'Follows a vegetarian diet.');
+  assert.deepEqual(reply.dishIds, []);
+});
+
+test('a correction after a detail turn sets aside the rejected offer while a question or revisit keeps it available', async (t) => {
+  const messages = [
+    { role: 'user', text: 'A dinner with protein.' },
+    {
+      role: 'assistant',
+      text: 'Try Shish Tawook.',
+      dishIds: ['shish-tawook', 'chicken-caesar'],
+      offerDishId: 'shish-tawook',
+    },
+    { role: 'user', text: 'Where is the protein?' },
+    {
+      role: 'assistant',
+      text: 'The grilled chicken in Shish Tawook.',
+      dishIds: [],
+      offerDishId: null,
+    },
+  ];
+  let decision, checked;
+  t.mock.method(globalThis, 'fetch', async (_url, request) => {
+    const payload = JSON.parse(JSON.parse(request.body).messages[1].content);
+    let value = decision;
+    if (payload.question) {
+      checked = payload.eligibleDishIds;
+      const id = checked[0];
+      value = {
+        reply: 'We have {dish:' + id + '}.',
+        dishIds: [id],
+        offerDishId: id,
+      };
+    }
+    return Response.json({
+      choices: [{ message: { content: JSON.stringify(value) } }],
+    });
+  });
+  const inspect = async (text, intent, dismissedDishIds) => {
+    decision = {
+      intent,
+      dismissedDishIds,
+      brief: 'The guest wants a substantial dinner.',
+      actions: [],
+    };
+    await talk(text, { messages, apiKey: 'test', context: friday });
+    return checked;
+  };
+  // A hallucinated rejection of a dish the diner never saw is ignored.
+  const corrected = await inspect(
+    'That still isn’t the dinner I had in mind.',
+    'recommend',
+    ['shish-tawook', 'harissa-salmon'],
+  );
+  assert.ok(!corrected.includes('shish-tawook'));
+  assert.ok(
+    corrected.includes('harissa-salmon') &&
+      corrected.includes('chicken-caesar'),
+  );
+  const others = await inspect('What else can I get?', 'alternatives', []);
+  assert.ok(
+    !others.includes('chicken-caesar') && !others.includes('shish-tawook'),
+  );
+  const facts = await inspect('What was in the chicken dish?', 'details', [
+    'shish-tawook',
+  ]);
+  assert.ok(facts.includes('shish-tawook'));
+  const revisit = await inspect(
+    'Show me your original chicken suggestion again.',
+    'recommend',
+    [],
+  );
+  assert.ok(revisit.includes('shish-tawook'));
 });

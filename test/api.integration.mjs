@@ -46,7 +46,11 @@ export async function fixture({
     });
     server = app.listen(0, '127.0.0.1');
     await once(server, 'listening');
-    return {url: 'http://127.0.0.1:' + server.address().port, close};
+    return {
+      url: 'http://127.0.0.1:' + server.address().port,
+      db: isolated,
+      close,
+    };
   } catch (e) {
     await close();
     throw e;
@@ -329,4 +333,213 @@ if (process.env.RUN_API_INTEGRATION === '1')
     assert.ok(providerCalls >= 2);
     assert.deepEqual((await diner('chat')).messages, []);
     assert.deepEqual((await diner('orders')).orders, []);
+  });
+
+if (
+  process.env.RUN_API_INTEGRATION === '1' &&
+  process.env.CHECK_DEEPSEEK === '1'
+)
+  test('live menu conversations resolve refinements and answer about the actual dish', async (t) => {
+    const f = await fixture({deepseek: true});
+    t.after(f.close);
+    const menu = (await browser(f.url)('menu')).menu;
+    const byId = new Map(menu.map((d) => [d.id, d]));
+
+    async function conversation(name, slot, priorChat) {
+      const diner = browser(f.url);
+      const context = {day: 'Saturday', slot};
+      const email = name.toLowerCase() + '@example.test';
+      assert.equal((await diner('login', {name, email})).status, 200);
+      let displayedDishIds = (await diner('recommend', {context})).dishIds;
+      if (priorChat) {
+        const chat = {
+          contextKey: context.day + '/' + context.slot,
+          orderAnchor: null,
+          constraints: priorChat.constraints,
+          messages: priorChat.messages.map((m) => ({
+            ...m,
+            context,
+            orderAnchor: null,
+          })),
+        };
+        await f.db
+          .collection('saffron_diners')
+          .updateOne({_id: email}, {$set: {chat}});
+        displayedDishIds = chat.messages.at(-1).dishIds;
+      }
+      return async function send(text) {
+        const result = await diner('chat', {
+          context,
+          text,
+          requestId: randomUUID(),
+          expectedEmail: email,
+          displayedDishIds,
+          bagItems: [],
+        });
+        assert.equal(result.status, 200, result.error);
+        assert.equal(result.provider, 'deepseek');
+        assert.equal(result.bagAction, null);
+        if (result.dishIds.length) displayedDishIds = result.dishIds;
+        const cards = result.dishIds.map((id) => byId.get(id));
+        assert.ok(
+          cards.every((d) => d?.images?.length),
+          'Every suggestion has a catalog dish and photo',
+        );
+        if (result.offerDishId)
+          assert.ok(result.dishIds.includes(result.offerDishId));
+        return {
+          reply: result.reply,
+          cards,
+          offered: byId.get(result.offerDishId),
+        };
+      };
+    }
+
+    await t.test(
+      'a typo refines a light dinner and the follow-up identifies its protein',
+      async () => {
+        const send = await conversation('Ellis', 'dinner');
+        const light = await send('i want a light thing today');
+        assert.ok(light.cards.length);
+        const protein = await send('i want a protain');
+        const sources = ['chicken', 'salmon', 'shrimp', 'chickpea', 'egg'];
+        const isLighterMain = (dish) =>
+          sources.includes(dish.ingredients[0]) &&
+          !dish.tags.includes('shareable');
+        assert.ok(protein.offered, protein.reply);
+        assert.ok(
+          protein.cards.every(isLighterMain),
+          JSON.stringify(protein.cards.map((d) => d.name)),
+        );
+        const details = await send('but where is the protein?');
+        assert.ok(
+          details.reply.toLowerCase().includes(protein.offered.ingredients[0]),
+          'Explain the actual protein source in ' +
+            protein.offered.name +
+            ': ' +
+            details.reply,
+        );
+        assert.notEqual(details.reply, protein.reply);
+        assert.doesNotMatch(
+          details.reply,
+          /\b\d+(?:\.\d+)?\s*(?:g(?:rams?)?|kcal|calories)\b/i,
+        );
+        const correction = await send('no i want a meal with protein');
+        assert.ok(
+          correction.cards.length && correction.cards.every(isLighterMain),
+          correction.reply,
+        );
+        assert.notEqual(
+          correction.cards[0].id,
+          protein.offered.id,
+          'A correction should move on from the primary dish the diner just questioned.',
+        );
+        // The reply or its checked menu evidence should connect the choice back to lightness.
+        assert.match(
+          [protein.reply, correction.reply].join(' '),
+          /light|lean|fresh|grilled|salad|greens|vegetables|cucumber/i,
+        );
+      },
+    );
+
+    await t.test(
+      'an existing conversation can recover from the earlier beet salad suggestion',
+      async () => {
+        const send = await conversation('Morgan', 'dinner', {
+          // Earlier deployed records had neither a meal brief nor a semantic/literal indicator.
+          constraints: {
+            rules: [{field: 'want', value: 'light', day: null, slot: null}],
+          },
+          messages: [
+            {role: 'user', text: 'i want a light thing today'},
+            {
+              role: 'assistant',
+              text: 'I’d suggest Garden Fattoush at $11. Light, with romaine and tomato.',
+              offerDishId: 'fattoush',
+              dishIds: ['fattoush', 'beet-feta-salad'],
+            },
+            {role: 'user', text: 'i want a protain'},
+            {
+              role: 'assistant',
+              text: 'I’d suggest Roasted Beet & Feta at $13. Light, with beet and feta.',
+              offerDishId: 'beet-feta-salad',
+              dishIds: ['beet-feta-salad', 'fattoush'],
+            },
+          ],
+        });
+        const explanation = await send('but where is the protein?');
+        assert.match(
+          explanation.reply,
+          /feta/i,
+          'Address the actual dish the diner is questioning',
+        );
+        assert.doesNotMatch(
+          explanation.reply,
+          /\b\d+(?:\.\d+)?\s*g(?:rams?)?\b/i,
+        );
+        const corrected = await send('no i want a meal with protein');
+        assert.ok(corrected.offered, corrected.reply);
+        assert.ok(
+          corrected.cards.every(
+            (dish) =>
+              !dish.tags.includes('shareable') &&
+              (dish.tags.includes('high-protein') ||
+                ['egg', 'chickpea', 'shrimp'].includes(dish.ingredients[0])),
+          ),
+          JSON.stringify(corrected.cards.map((d) => d.name)),
+        );
+      },
+    );
+
+    await t.test(
+      'a legume-based meal retains vegan and price constraints',
+      async () => {
+        const send = await conversation('Casey', 'lunch');
+        await send('I am vegan. Keep lunch under $15.');
+        const refined = await send(
+          "I'd like a filling meal built around legumes.",
+        );
+        assert.ok(refined.offered, refined.reply);
+        assert.ok(
+          refined.cards.every(
+            (d) =>
+              d.tags.includes('vegan') &&
+              d.price < 15 &&
+              d.ingredients.includes('chickpea'),
+          ),
+          JSON.stringify(refined.cards.map((d) => d.name)),
+        );
+        assert.ok(
+          !refined.offered.tags.includes('shareable'),
+          'Choose the meal as the primary offer',
+        );
+        const details = await send(
+          'What legume is in the one you recommended?',
+        );
+        assert.match(details.reply, /chickpeas?|garbanzo/i);
+      },
+    );
+
+    await t.test(
+      'a creamy, floral dessert is found within the prior budget',
+      async () => {
+        const send = await conversation('Riley', 'afternoon');
+        await send('I want an afternoon sweet for less than $10.');
+        const floral = await send(
+          'Actually I want something creamy with a floral flavor, same budget.',
+        );
+        assert.equal(floral.offered?.id, 'rose-panna-cotta', floral.reply);
+        assert.ok(
+          floral.cards.every(
+            (d) =>
+              d.tags.includes('dessert') &&
+              d.price < 10 &&
+              d.ingredients.includes('rose water'),
+          ),
+          JSON.stringify(floral.cards.map((d) => d.name)),
+        );
+        const details = await send("What's the floral ingredient in it?");
+        assert.match(details.reply, /rose\s*water/i);
+      },
+    );
   });
