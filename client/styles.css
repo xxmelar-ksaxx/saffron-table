@@ -279,6 +279,10 @@ img {
   color: inherit;
   margin-left: 0.3rem;
 }
+.entry-page {
+  --welcome-toolbar-height: 83px;
+  --welcome-padding: clamp(34px, 5vh, 68px);
+}
 .welcome-header,
 .app-bar {
   border-bottom: 1px solid var(--line);
@@ -289,7 +293,7 @@ img {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  min-height: 83px;
+  min-height: var(--welcome-toolbar-height, 83px);
   gap: 1rem;
 }
 .restaurant-caption {
@@ -303,7 +307,7 @@ img {
   grid-template-columns: minmax(300px, 0.85fr) minmax(390px, 1.15fr);
   gap: clamp(42px, 7vw, 114px);
   align-items: center;
-  padding-block: clamp(34px, 5vh, 68px);
+  padding-block: var(--welcome-padding);
 }
 .welcome-copy {
   padding: 1.25rem 0 1.25rem clamp(0px, 1vw, 20px);
@@ -399,8 +403,10 @@ textarea::placeholder {
   position: relative;
   overflow: hidden;
   aspect-ratio: 0.99;
-  min-height: 470px;
-  max-height: 720px;
+  --available-height: calc(100svh - var(--welcome-toolbar-height) - 1px - 2 * var(--welcome-padding));
+  width: 100%;
+  min-height: min(var(--photo-min-height, 470px), var(--available-height));
+  max-height: min(720px, var(--available-height));
   touch-action: pan-y;
   border-radius: 24px 86px 24px 24px;
   background: #e8e8da;
@@ -1284,7 +1290,7 @@ textarea::placeholder {
 }
 @media (min-width: 1600px) {
   .hero-shot {
-    min-height: 650px;
+    --photo-min-height: 650px;
   }
 }
 @media (max-width: 1100px) {
@@ -1301,7 +1307,7 @@ textarea::placeholder {
     gap: 38px;
   }
   .hero-shot {
-    min-height: 480px;
+    --photo-min-height: 480px;
   }
 }
 @media (max-width: 820px) {
@@ -1322,13 +1328,15 @@ textarea::placeholder {
     gap: 25px;
   }
   .hero-shot {
-    min-height: 445px;
+    --photo-min-height: 445px;
     border-radius: 20px 58px 20px 20px;
   }
   .welcome-copy h1 {
     font-size: clamp(3.65rem, 7.9vw, 4.55rem);
   }
-  .welcome-toolbar,
+  .entry-page {
+    --welcome-toolbar-height: 68px;
+  }
   .app-toolbar {
     min-height: 68px;
   }
@@ -1349,7 +1357,7 @@ textarea::placeholder {
   }
   .hero-shot {
     min-height: 0;
-    width: 100%;
+    max-height: none;
     height: clamp(172px, 43vw, 245px);
     aspect-ratio: auto;
     border-radius: 14px 45px 14px 14px;
