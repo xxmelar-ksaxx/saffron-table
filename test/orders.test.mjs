@@ -25,6 +25,7 @@ test('catalog has 24 unique dishes, two photos each and eight populated categori
     );
   for (const d of publicMenu('https://example.org/menu')) {
     assert.equal(new Set(d.images).size, 2);
+    assert.ok(Number.isInteger(d.calories) && d.calories > 0);
     assert.ok(
       d.images.every((u) => u.startsWith('https://example.org/menu/dishes/')),
     );
@@ -37,6 +38,11 @@ test('checkout enforces menu pricing, deterministic idempotency and user isolati
   const a = orderDraft('a@example.com', sample),
     b = orderDraft('a@example.com', sample);
   assert.equal(a.total, 32);
+  assert.equal(a.items[0].unitCalories, 560);
+  assert.equal(orderView(a).totalCalories, 1120);
+  const legacy = {...a, items: a.items.map(({unitCalories, ...item}) => item)};
+  assert.equal(orderView(legacy).totalCalories, 1120);
+  assert.equal(orderView({...a, items: [{...a.items[0], unitCalories: 500}]}).totalCalories, 1000);
   assert.equal(a._id, b._id);
   assert.notEqual(a._id, orderDraft('b@example.com', sample)._id);
   assert.equal(sameDraft(a, b), true);

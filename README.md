@@ -2,7 +2,7 @@
 
 [Open the live restaurant demo](https://saffron.yousif0.com).
 
-Saffron Table is an English-language restaurant ordering assistant. The menu has 24 Mediterranean dishes in eight categories, with USD prices, listed ingredients and allergens, spice levels and two original photos per dish. Guests can chat, choose a day and time, explore the menu, inspect dishes, place a simulated order, and revisit their history.
+Saffron Table is an English-language restaurant ordering assistant. The menu has 24 Mediterranean dishes in eight categories, with USD prices, estimated calories per menu serving, listed ingredients and allergens, spice levels and two original photos per dish. Guests can chat, choose a day and time, explore the menu, inspect dishes, place a simulated order, and revisit their history.
 
 ## Run locally
 
@@ -46,6 +46,8 @@ The server reads an existing `.env` in either this directory or its parent. Proc
 - **Memory** — Direct statements may apply to the guest overall, a weekday, a time range, their combination or the current order. Explicit restrictions and current price limits take precedence over inferred habits. Confirmed orders provide evidence for favorite dishes, categories and flavors. Spending profiles use the price per dish in each confirmed order, so quantity alone does not inflate the estimate. The engine uses the median and middle half of observed prices, starting with comparable day-and-time orders and widening to the same time range or overall history when evidence is sparse. A stated treat occasion or repeated higher spending in comparable orders can produce an optional premium pick. For “once a week,” only confirmation of the suggested premium dish uses that allowance. A unique MongoDB index protects it across simultaneous checkouts. The week starts Monday at midnight in the restaurant time zone, Asia/Riyadh. Moving the demo selector stays within that week. Marked treats are excluded from usual spending estimates.
 - **Persistence** — MongoDB holds guest profiles, the current conversation, seven-day browser sessions, and confirmed order snapshots. Each diner’s most recent 200 orders inform recommendations. Chat writes use revision checks to protect concurrent edits. Checkout uses server-side catalog prices, a per-user idempotency key, and an atomic insert. Retrying the same confirmation returns one order. Admin statistics are aggregated from the same confirmed orders.
 - **Scope** — Email entry intentionally models a demo identity. Anyone who knows an email can assume that identity, including the admin email. Use fictional identities when sharing the demo. Menu allergen data describes listed ingredients and does not establish kitchen cross-contact practices. Time ranges guide ranking and can be explored freely across the full catalog.
+
+Calorie figures are illustrative estimates for one serving of each demo recipe. Bag and receipt totals multiply those estimates by quantities. New receipts preserve the per-serving estimate at checkout. Older receipts use the current estimate when the dish is still in the catalog.
 
 ## Validation
 

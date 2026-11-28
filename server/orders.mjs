@@ -34,7 +34,7 @@ export function orderDraft(email, input) {
   }
   const lines = Array.from(quantities, ([dishId, quantity]) => {
     const dish = dishMap.get(dishId);
-    return {dishId, name: dish.name, quantity, unitPrice: dish.price};
+    return {dishId, name: dish.name, quantity, unitPrice: dish.price, unitCalories: dish.calories};
   });
   const id = createHash('sha256')
     .update(email + '\0' + requestId)
@@ -54,7 +54,16 @@ export function orderDraft(email, input) {
   };
 }
 export function orderView({_id, createdAt, context, total, items, treat}) {
-  return {id: _id, createdAt, context, total, items, ...(treat ? {treat} : {})};
+  // Older receipts predate calorie snapshots. Use today's estimate if the dish is still on the menu.
+  const lines = items.map((item) => ({
+    ...item,
+    unitCalories: item.unitCalories ?? dishMap.get(item.dishId)?.calories ?? null,
+  }));
+  return {id: _id, createdAt, context, total, items: lines, totalCalories: sumCalories(lines), ...(treat ? {treat} : {})};
+}
+export function sumCalories(items) {
+  if (items.some((item) => !Number.isInteger(item.unitCalories))) return null;
+  return items.reduce((total, item) => total + item.unitCalories * item.quantity, 0);
 }
 export function sameDraft(a, b) {
   return (

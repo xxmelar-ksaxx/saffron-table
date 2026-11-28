@@ -72,6 +72,7 @@ const escape = (value) =>
   );
 const el = (selector, parent = document) => parent.querySelector(selector);
 const byId = (id) => store.menu.find((dish) => dish.id === id);
+const kcal = (value) => '≈ ' + Number(value).toLocaleString('en-US') + ' kcal';
 const price = (value) => currency.format(Number(value) || 0);
 const count = () => Object.values(store.cart).reduce((sum, n) => sum + n, 0);
 const total = () =>
@@ -321,7 +322,7 @@ function contexts() {
 }
 function card(d, index = 0) {
   return `<article class="dish-card" style="--entry:${Math.min(index, 5)}"><button type="button" class="dish-image" data-dish="${escape(d.id)}" aria-label="View ${escape(d.name)} and photos">${art(d, 0, index > 2)}<span class="expand-hint">${icon('expand', 16)}</span></button>
-  <div class="dish-info"><div class="dish-category">${escape(d.category)}</div><button class="dish-title bare" data-dish="${escape(d.id)}">${escape(d.name)}</button>
+  <div class="dish-info"><div class="dish-category">${escape(d.category)} · ${kcal(d.calories)}</div><button class="dish-title bare" data-dish="${escape(d.id)}">${escape(d.name)}</button>
   <p>${escape(d.description || (d.ingredients || []).slice(0, 4).join(', '))}</p><div class="dish-bottom"><strong>${price(d.price)}</strong><button type="button" class="add-button" data-add="${escape(d.id)}" aria-label="Add ${escape(d.name)} to your bag">${icon('plus', 16)}<span>Add</span></button></div></div></article>`;
 }
 const occasions = {
@@ -343,7 +344,7 @@ function chatDishGroup(ids, reasons, eager = false) {
       return `<article class="chat-dish" data-suggested-id="${id}">
       <button type="button" class="chat-dish-detail" data-dish="${id}" data-pick-reason="${escape(reasons?.[d.id])}" aria-label="View ${name} and photos">
         <span class="chat-photo">${art(d, 0, !eager)}<span class="chat-expand">${icon('expand', 15)}</span></span>
-        <span class="chat-dish-name">${name}</span>
+        <span class="chat-dish-name">${name}</span><small class="chat-calories">${kcal(d.calories)}</small>
       </button>
       <div class="chat-dish-foot"><strong class="chat-price">${price(d.price)}</strong><button type="button" class="chat-add" data-add="${id}" aria-label="Add ${name} to your bag">${icon('plus', 16)}</button></div>
     </article>`;
@@ -455,10 +456,11 @@ function historyPage() {
                 (
                   o,
                 ) => `<article class="order-record"><div class="order-record-head"><div><span class="eyebrow">${escape(dateFmt.format(new Date(o.createdAt)))}</span><h2>${escape(contextText(o.context))}</h2></div><strong>${price(o.total)}</strong></div>
+  ${o.totalCalories != null ? `<p>Estimated total · ${kcal(o.totalCalories)}</p>` : ''}
   <div class="order-lines">${o.items
     .map((it) => {
       const d = byId(it.dishId);
-      return `<div class="order-line">${d ? `<button class="order-thumb" data-dish="${escape(d.id)}" aria-label="View ${escape(d.name)}">${art(d)}</button>` : ''}<span>${escape(it.name)}<small>Qty ${it.quantity}</small></span><b>${price(it.unitPrice * it.quantity)}</b></div>`;
+      return `<div class="order-line">${d ? `<button class="order-thumb" data-dish="${escape(d.id)}" aria-label="View ${escape(d.name)}">${art(d)}</button>` : ''}<span>${escape(it.name)}<small>Qty ${it.quantity}${it.unitCalories != null ? ` · ${kcal(it.unitCalories * it.quantity)}` : ''}</small></span><b>${price(it.unitPrice * it.quantity)}</b></div>`;
     })
     .join('')}</div></article>`,
               )
@@ -977,7 +979,7 @@ function dishDialog(id) {
   ${imgs > 1 ? `<div class="gallery-controls">${iconButton('photo-prev', 'Previous photo', 'left')}<span>${photoIndex + 1} / ${imgs}</span>${iconButton('photo-next', 'Next photo', 'right')}</div>` : ''}</div>
   <div class="dialog-body dish-dialog-info"><div class="eyebrow">${escape(d.category)}</div><div class="dish-dialog-heading"><h2 id="dialog-title">${escape(d.name)}</h2><strong>${price(d.price)}</strong></div>
   <p>${escape(d.description)}</p><div class="tags">${tags.map((tag) => `<span>${icon('leaf', 13)} ${escape(tag)}</span>`).join('')}<span>${['Mild', 'Light spice', 'Medium spice', 'Spicy'][d.spice] || 'Mild'}</span></div>
-  <dl class="dish-facts"><div><dt>Ingredients</dt><dd>${escape((d.ingredients || []).join(', '))}</dd></div><div><dt>Allergens</dt><dd>${escape((d.allergens || []).join(', ') || 'None listed')}</dd></div></dl>
+  <dl class="dish-facts"><div><dt>Estimated calories per serving</dt><dd>${kcal(d.calories)}</dd></div><div><dt>Ingredients</dt><dd>${escape((d.ingredients || []).join(', '))}</dd></div><div><dt>Allergens</dt><dd>${escape((d.allergens || []).join(', ') || 'None listed')}</dd></div></dl>
   ${why ? `<div class="why-box">${icon('memory', 17)}<div><strong>Why this dish?</strong><p>${escape(why)}</p></div></div>` : ''}
   <button class="primary wide" data-action="add-dialog" data-id="${escape(id)}">${icon('bag', 18)} Add to bag · ${price(d.price)}</button></div></div>`;
 }
@@ -993,9 +995,10 @@ function bagDialog() {
       ? `<p class="bag-context">${icon('clock', 16)} ${escape(contextText(store.ctx))}</p><div class="bag-lines">${entries
           .map(([id, q]) => {
             const d = byId(id);
-            return `<div class="bag-line"><span class="order-thumb">${art(d)}</span><div><strong>${escape(d.name)}</strong><small>${price(d.price)} each</small><div class="quantity"><button data-subtract="${escape(id)}" aria-label="Remove one ${escape(d.name)}" ${store.checkingOut ? 'disabled' : ''}>${icon('minus', 13)}</button><span>${q}</span><button data-add="${escape(id)}" aria-label="Add one ${escape(d.name)}" ${store.checkingOut || q >= 20 ? 'disabled' : ''}>${icon('plus', 13)}</button></div></div><b>${price(d.price * q)}</b></div>`;
+            return `<div class="bag-line"><span class="order-thumb">${art(d)}</span><div><strong>${escape(d.name)}</strong><small>${price(d.price)} · ${kcal(d.calories)} each</small><div class="quantity"><button data-subtract="${escape(id)}" aria-label="Remove one ${escape(d.name)}" ${store.checkingOut ? 'disabled' : ''}>${icon('minus', 13)}</button><span>${q}</span><button data-add="${escape(id)}" aria-label="Add one ${escape(d.name)}" ${store.checkingOut || q >= 20 ? 'disabled' : ''}>${icon('plus', 13)}</button></div></div><b>${price(d.price * q)}</b></div>`;
           })
           .join('')}</div>
+  <div class="order-total"><span>Estimated calories</span><strong>${kcal(entries.reduce((sum, [id, q]) => sum + byId(id).calories * q, 0))}</strong></div>
   <div class="order-total"><span>Total</span><strong>${price(total())}</strong></div><p class="demo-note">Demo checkout. No payment will be taken.</p>
   ${activeDialog.error ? errorBlock(activeDialog.error) : ''}
   <button class="primary wide" data-action="confirm-order" ${store.checkingOut ? 'disabled' : ''}>${icon('check', 17)} ${store.checkingOut ? 'Confirming order…' : 'Confirm demo order'}</button>`

@@ -741,3 +741,31 @@ if (
     );
     assert.equal((await diner('orders')).orders.length, 1);
   });
+
+if (process.env.RUN_API_INTEGRATION === '1')
+  test('calories follow discussed choices, live bag quantities and the saved receipt', async (t) => {
+    const f = await fixture({deepseek: process.env.CHECK_DEEPSEEK === '1'});
+    t.after(f.close);
+    const diner = browser(f.url);
+    const email = 'calorie-check@example.test';
+    await diner('login', {email, name: 'Taylor'});
+    const context = {day: 'Friday', slot: 'lunch'};
+    const choices = ['fattoush', 'salmon-grain-bowl', 'date-pancakes'];
+    const bagItems = [{dishId: 'fattoush', quantity: 2}, {dishId: 'date-pancakes', quantity: 1}];
+    await seedChat(f.db, email, context, {messages: [
+      {role: 'user', text: 'Are they healthy?'},
+      {role: 'assistant', text: 'Garden Fattoush is a vegetable salad, Salmon Grain Bowl features fish and farro, and Date Pancakes are a sweet breakfast.', dishIds: choices},
+    ]});
+    const ask = async (text, items = bagItems) => {
+      const result = await diner('chat', {text, context, requestId: randomUUID(), bagItems: items});
+      assert.equal(result.status, 200, result.error);
+      assert.equal(result.bagAction, null, result.reply);
+      return result.reply;
+    };
+    assert.match(await ask('what are the total calories'), /1,400 kcal/);
+    assert.match(await ask('How many calories are in my bag?'), /1,060 kcal/);
+    const confirmed = await diner('orders', {context, requestId: randomUUID(), items: bagItems});
+    assert.equal(confirmed.order.totalCalories, 1060);
+    assert.match(await ask('How many calories in my last confirmed order?', []), /1,060 kcal/);
+    assert.match(await ask('And how many calories are in my bag now?', []), /0 kcal/);
+  });

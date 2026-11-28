@@ -7,6 +7,7 @@ import {
   refersToOffer,
   validAction,
 } from './interpret.mjs';
+import { calorieReply } from './calories.mjs';
 import { answerMenuQuestion } from './speaker.mjs';
 
 const money = (n) =>
@@ -1097,6 +1098,10 @@ function modelContext(input) {
     eligibleDishIds: menu
       .filter((dish) => eligibleForOrder(dish, current))
       .map((dish) => dish.id),
+    recentConfirmedOrders: (input.orders || []).slice(0, 12).map((order, i) => ({
+      orderNumber: i + 1, context: order.context, createdAt: order.createdAt,
+      items: order.items?.map(({dishId, quantity}) => ({dishId, quantity})),
+    })),
     previousMeal: ranked.previousMeal,
     rankedCandidates: ranked.dishIds,
     tasteMemory: ranked.insights,
@@ -1193,7 +1198,10 @@ export async function converse(input) {
     bagAction = null,
     awaitingSelection = false;
   let reasons = info.reasons;
-  if (menuQuestion) {
+  if (plan.intent === 'calories') {
+    picks = [];
+    reply = calorieReply(plan.calorieQuery, menu, bagItems, orders);
+  } else if (menuQuestion) {
     const { effective } = contextualRules(
       state.preferences,
       state.constraints,
@@ -1227,6 +1235,7 @@ export async function converse(input) {
       menu,
       eligible,
       info,
+      bagItems,
       rules: effective,
     });
     reply = answer.reply;

@@ -180,6 +180,12 @@
 .chat-dish-detail:is(:hover, :focus-visible) .chat-expand {
   opacity: 1;
 }
+.chat-calories {
+  display: block;
+  padding-inline: 12px;
+  font-size: 0.75rem;
+  color: var(--muted);
+}
 .chat-dish-name {
   display: block;
   font: 400 clamp(1rem, 1.65vw, 1.34rem)/1.14 var(--serif);

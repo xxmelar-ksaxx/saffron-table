@@ -113,10 +113,12 @@ test('asks the model to repair ungrounded ingredient claims and prevents ineligi
   assert.equal(calls, 2);
 });
 
-test('the menu has no quantitative nutrition values or transaction capabilities', async (t) => {
+test('calorie tokens use menu estimates and unsupported nutrient or purchase claims are rejected', async (t) => {
   let reply = 'There are 42 grams of protein in {dish:chicken-caesar}.';
   model(t, () => ({reply, dishIds: [chosen], offerDishId: null}));
   await assert.rejects(answerMenuQuestion(turn), {status: 503});
+  reply = '{dish:chicken-caesar} has {calories:chicken-caesar}.';
+  assert.match((await answerMenuQuestion(turn)).reply, /about 530 kcal per serving/);
   reply = 'I’ve added the {dish:chicken-caesar} to your bag.';
   await assert.rejects(answerMenuQuestion(turn), {status: 503});
 });
