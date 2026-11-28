@@ -10,6 +10,7 @@ import {
   validContext,
 } from './menu.mjs';
 import {confirmedTreat, converse, recommend} from './engine.mjs';
+import {chatRequest, replayTurn, replyView} from './chat-turn.mjs';
 import {orderDraft, orderView, sameDraft, HttpError} from './orders.mjs';
 
 const cookieName = 'saffron_session';
@@ -178,6 +179,14 @@ export async function createApp({db, config}) {
     const auth = await identity(req);
     if (!auth)
       throw new HttpError(401, 'Enter your name and email to open your table.');
+    if (
+      req.body?.expectedEmail !== undefined &&
+      req.body.expectedEmail !== auth.email
+    )
+      throw new HttpError(
+        409,
+        'The active account changed. Reload before continuing.',
+      );
     req.diner = auth;
     next();
   });
@@ -198,7 +207,10 @@ export async function createApp({db, config}) {
       {_id: req.diner.email},
       {projection: {'chat.messages': 1}},
     );
-    res.json({messages: user?.chat?.messages || []});
+    const messages = (user?.chat?.messages || []).map(
+      ({fingerprint, ...message}) => message,
+    );
+    res.json({messages});
   });
   app.post('/api/chat/new', async (req, res) => {
     await users.updateOne(
@@ -209,9 +221,8 @@ export async function createApp({db, config}) {
   });
   app.post('/api/chat', async (req, res) => {
     const context = contextOf(req.body);
-    const text = typeof req.body?.text === 'string' ? req.body.text.trim() : '';
-    if (!text || text.length > 1600)
-      throw new HttpError(400, 'Write a message of 1–1,600 characters.');
+    const request = chatRequest(req.body, context);
+    const {text, requestId, bagItems} = request;
     const [user, history] = await Promise.all([
       users.findOne({_id: req.diner.email}),
       recentOrders(req.diner.email),
@@ -219,6 +230,8 @@ export async function createApp({db, config}) {
     const messages = user.chat?.messages || [];
     const contextKey = context.day + '/' + context.slot;
     const orderAnchor = history[0]?.id ?? null;
+    const replay = replayTurn(user, request, orderAnchor);
+    if (replay) return res.json(replay);
     const sameOrder =
       user.chat?.contextKey === contextKey &&
       (user.chat.orderAnchor ?? null) === orderAnchor;
@@ -245,12 +258,8 @@ export async function createApp({db, config}) {
     // A diner can refer to opening picks or to cards still visible from an
     // earlier time selection. Preserve their display order without replaying
     // the old meal's conversation or temporary restrictions.
-    const displayed = req.body.displayedDishIds;
-    const cardIds = Array.isArray(displayed)
-      ? [...new Set(displayed.slice(0, 3).filter((id) => dishMap.has(id)))]
-      : !messages.length
-        ? recommend(input).dishIds
-        : [];
+    const cardIds =
+      request.displayed ?? (!messages.length ? recommend(input).dishIds : []);
     const priorCards =
       lastMessages
         .slice(-5)
@@ -265,20 +274,42 @@ export async function createApp({db, config}) {
         role: 'assistant',
         text: 'The most recent dish cards displayed in this chat are listed in their on-screen order.',
         dishIds: cardIds,
+        displayOnly: true,
+        offerDishId: null,
       });
     }
     const result = await converse({
       ...input,
       messages: lastMessages,
+      bagItems,
       text,
       apiKey: config.apiKey,
     });
-    const view = resultView(result),
-      updated = [
-        ...messages,
-        {role: 'user', text, context, orderAnchor},
-        {role: 'assistant', text: result.reply, ...view, context, orderAnchor},
-      ].slice(-60);
+    const assistant = {
+      role: 'assistant',
+      text: result.reply,
+      ...resultView(result),
+      context,
+      orderAnchor,
+      requestId,
+      fingerprint: request.fingerprint,
+      provider: result.provider,
+      offerDishId: result.offerDishId ?? null,
+      bagAction: request.handlesBag ? (result.bagAction ?? null) : null,
+      awaitingSelection: result.awaitingSelection === true,
+    };
+    // Older open browser tabs can discuss a choice but cannot apply a chat add.
+    if (!request.handlesBag && result.bagAction?.type === 'add') {
+      const dish = dishMap.get(result.bagAction.dishId);
+      assistant.text =
+        dish.name + ' it is. Tap the + on its card to add it to your bag.';
+      assistant.dishIds = [dish.id];
+    }
+    const updated = [
+      ...messages,
+      {role: 'user', text, context, orderAnchor, requestId},
+      assistant,
+    ].slice(-60);
     // Persist long-term corrections and their originating turn together. Another tab or
     // a new conversation can invalidate the model's snapshot while it is thinking.
     const write = await users.updateOne(
@@ -294,14 +325,22 @@ export async function createApp({db, config}) {
           },
         },
         $inc: {revision: 1},
+        $push: {recentChatRequests: {$each: [requestId], $slice: -128}},
       },
     );
-    if (!write.modifiedCount)
+    if (!write.modifiedCount) {
+      const latest = await users.findOne(
+        {_id: user._id},
+        {projection: {chat: 1, recentChatRequests: 1}},
+      );
+      const concurrent = replayTurn(latest, request, orderAnchor);
+      if (concurrent) return res.json(concurrent);
       throw new HttpError(
         409,
         'Your conversation changed in another tab. Reload it and send your message again.',
       );
-    res.json({reply: result.reply, ...view, provider: result.provider});
+    }
+    res.json(replyView(assistant));
   });
   app.get('/api/orders', async (req, res) => {
     res.json({

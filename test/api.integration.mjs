@@ -215,3 +215,66 @@ if (process.env.RUN_API_INTEGRATION === '1')
       nextOrder.dishIds.some((id) => menu.find((d) => d.id === id).price >= 10),
     );
   });
+
+if (process.env.RUN_API_INTEGRATION === '1')
+  test('a conversational selection is idempotent, personal, and remains separate from checkout', async (t) => {
+    const f = await fixture({deepseek: process.env.CHECK_DEEPSEEK === '1'});
+    t.after(f.close);
+    const diner = browser(f.url),
+      email = 'diner-choice@example.test';
+    const context = {day: 'Friday', slot: 'dinner'};
+    const send = (text, extra = {}) =>
+      diner('chat', {
+        context,
+        text,
+        bagItems: [],
+        requestId: randomUUID(),
+        expectedEmail: email,
+        ...extra,
+      });
+    await diner('login', {name: 'Avery', email});
+    const offer = await send('I like chicken. Which one would you suggest?');
+    assert.equal(offer.status, 200);
+    assert.ok(offer.offerDishId && offer.dishIds.includes(offer.offerDishId));
+    const requestId = randomUUID();
+    const acceptance = {requestId, displayedDishIds: offer.dishIds};
+    const [a, b] = await Promise.all([
+      send('let us do it', acceptance),
+      send('let us do it', acceptance),
+    ]);
+    assert.equal(a.status, 200);
+    assert.deepEqual(a, b);
+    assert.deepEqual(a.bagAction, {
+      type: 'add',
+      dishId: offer.offerDishId,
+      quantity: 1,
+    });
+    assert.deepEqual(a.dishIds, []);
+    assert.equal((await diner('chat')).messages.length, 4);
+    assert.deepEqual((await diner('orders')).orders, []);
+    const different = await send('something else', acceptance);
+    assert.equal(different.status, 409);
+    assert.equal(
+      (await send('yes', {expectedEmail: 'other@example.test'})).status,
+      409,
+    );
+    const bagItems = [{dishId: offer.offerDishId, quantity: 1}];
+    const wrongAccountOrder = await diner('orders', {
+      context,
+      items: bagItems,
+      requestId: randomUUID(),
+      expectedEmail: 'other@example.test',
+    });
+    assert.equal(wrongAccountOrder.status, 409);
+    const review = await send("That's all, thanks.", {bagItems});
+    assert.equal(review.bagAction?.type, 'review');
+    assert.deepEqual(review.dishIds, []);
+    assert.equal(
+      (await diner('chat')).messages.at(-1).bagAction.type,
+      'review',
+    );
+    assert.deepEqual((await diner('orders')).orders, []);
+    await diner('chat/new', {});
+    assert.equal((await send('let us do it', acceptance)).status, 409);
+    assert.deepEqual((await diner('chat')).messages, []);
+  });

@@ -136,6 +136,80 @@ async function checkReplyCards(turn, answer, menu) {
   return cards.first();
 }
 
+async function sendAcrossReload(page, words) {
+  // Let the server commit the turn, then simulate leaving the page before the
+  // result reaches the client. The same tab must resume the same request.
+  const committed = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  await page.route(
+    '**/api/chat',
+    async (route) => {
+      try {
+        const requestId = route.request().postDataJSON().requestId;
+        const response = await route.fetch();
+        assert.equal(response.status(), 200);
+        const receipt = await response.json();
+        assert.ok(requestId);
+        committed.resolve({requestId, receipt});
+        await release.promise;
+        // Navigation may already have cancelled this original browser request.
+        await route.fulfill({response}).catch(() => {});
+      } catch (error) {
+        committed.reject(error);
+      }
+    },
+    {times: 1},
+  );
+  try {
+    await page.getByLabel('Message your table assistant').fill(words);
+    await page.getByRole('button', {name: 'Send message'}).click();
+    const {requestId, receipt} = await committed.promise;
+    const resumed = page.waitForResponse(
+      (r) =>
+        new URL(r.url()).pathname === '/api/chat' &&
+        r.request().method() === 'POST' &&
+        r.request().postDataJSON()?.requestId === requestId,
+    );
+    await page.reload({waitUntil: 'domcontentloaded'});
+    release.resolve();
+    const retry = await resumed;
+    assert.equal(retry.status(), 200);
+    const answer = await retry.json();
+    assert.equal(answer.reply, receipt.reply);
+    assert.deepEqual(answer.bagAction, receipt.bagAction);
+    const turn = page.locator('#chat-log .message.theirs').last();
+    await expect(turn.locator('.message-text')).toHaveText(answer.reply);
+    await expect(
+      page
+        .locator('#chat-log .message.mine')
+        .getByText(words, {exact: true}),
+    ).toHaveCount(1);
+    return {answer, turn};
+  } finally {
+    release.resolve();
+  }
+}
+
+async function verifyAcceptedDish(page, id, name, words, send = sendTurn) {
+  const {answer, turn} = await send(page, words);
+  assert.deepEqual(answer.bagAction, {type: 'add', dishId: id, quantity: 1});
+  assert.match(
+    answer.reply,
+    /anything else|something else|another|else would you|anything more/i,
+  );
+  await expect(turn.locator('.message-text')).toContainText(name);
+  await expect(turn.locator('.chat-dish')).toHaveCount(0);
+  await expect(page.locator('.bag-button b')).toHaveText('1');
+  const viewBag = turn.getByRole('button', {name: 'View bag', exact: true});
+  await viewBag.click();
+  const lines = page.locator('dialog .bag-line');
+  await expect(lines).toHaveCount(1);
+  await expect(lines.first()).toContainText(name);
+  await expect(lines.first().locator('.quantity span')).toHaveText('1');
+  await page.getByRole('button', {name: 'Close', exact: true}).click();
+  return answer;
+}
+
 async function startNewChat(page) {
   await page.locator('[data-action="new-chat"]').click();
   await page.locator('[data-action="new-chat-confirm"]').click();
@@ -194,6 +268,13 @@ try {
   assert.match(greeting.answer.reply, /breakfast/i);
   assert.match(greeting.answer.reply, /\?/);
   await snapshot(page, 'desktop-greeting');
+  const ambiguous = await sendTurn(page, 'Let us do it');
+  assert.ok(
+    !ambiguous.answer.bagAction,
+    'A greeting has no single offered dish',
+  );
+  assert.match(ambiguous.answer.reply, /which|what|choose/i);
+  await expect(page.locator('.bag-button b')).toHaveText('0');
 
   const breakfast = await sendTurn(
     page,
@@ -202,16 +283,31 @@ try {
   await checkReplyCards(breakfast.turn, breakfast.answer, menu);
   for (const id of breakfast.answer.dishIds)
     assert.ok(menu.find((dish) => dish.id === id).price < 15);
+  const secondDish = menu.find(
+    (dish) => dish.id === breakfast.answer.dishIds[1],
+  );
+  const details = await sendTurn(
+    page,
+    'Which ingredients are in the second one?',
+  );
+  assert.ok(details.answer.reply.includes(secondDish.name));
+  assert.ok(details.answer.reply.includes(secondDish.ingredients[0]));
   await page.getByLabel('Day', {exact: true}).selectOption('Friday');
   await page.getByLabel('Time', {exact: true}).selectOption('dinner');
   await expect(page.locator('#chat-log .starter-picks')).toHaveCount(0);
   await expect(breakfast.turn).toContainText('Saturday');
   const dinner = await sendTurn(
     page,
-    'I love grilled dishes. What would you suggest for Friday dinner?',
+    'I like chicken. What would you suggest for Friday dinner?',
   );
   const dishCard = await checkReplyCards(dinner.turn, dinner.answer, menu);
   const chosenDish = menu.find((dish) => dish.id === dinner.answer.dishIds[0]);
+  assert.equal(chosenDish.id, 'shish-tawook');
+  assert.ok(dinner.answer.reply.includes(chosenDish.name));
+  assert.ok(
+    dinner.answer.dishIds.length > 1,
+    'There are alternatives beside the lead offer',
+  );
   const chosenPrice = new Intl.NumberFormat('en-US', {
     style: 'currency',
     currency: 'USD',
@@ -221,16 +317,45 @@ try {
   await expect(page.locator('dialog')).toContainText(chosenDish.name);
   await page.keyboard.press('Escape');
   await expect(page.getByRole('dialog')).toHaveCount(0);
-  await dishCard.locator('[data-add]').click();
-  const secondDish = menu.find((dish) => dish.id === dinner.answer.dishIds[1]);
-  const details = await sendTurn(
+  const accepted = await verifyAcceptedDish(
     page,
-    'Which ingredients are in the second one?',
+    chosenDish.id,
+    chosenDish.name,
+    'let us do it',
   );
-  assert.ok(details.answer.reply.includes(secondDish.name));
-  assert.ok(details.answer.reply.includes(secondDish.ingredients[0]));
+  await snapshot(page, 'desktop-chat-acceptance');
+  await page.reload();
+  const restored = page.locator('#chat-log .message.theirs').last();
+  await expect(restored.locator('.message-text')).toHaveText(accepted.reply);
+  await expect(page.locator('.bag-button b')).toHaveText('1');
+  await page.getByLabel('Day', {exact: true}).selectOption('Friday');
+  await page.getByLabel('Time', {exact: true}).selectOption('dinner');
+  const again = await sendTurn(page, 'Yes');
+  assert.notEqual(
+    again.answer.bagAction?.type,
+    'add',
+    'Responding to the follow-up cannot accept the old offer twice',
+  );
+  await expect(page.locator('.bag-button b')).toHaveText('1');
   const thanks = await sendTurn(page, 'Thank you!');
   await expect(thanks.turn.locator('.chat-dish')).toHaveCount(0);
+  await expect(page.locator('.bag-button b')).toHaveText('1');
+  const done = await sendTurn(page, 'Nothing else, thanks.');
+  assert.equal(done.answer.bagAction?.type, 'review');
+  await expect(done.turn.locator('.chat-dish')).toHaveCount(0);
+  await done.turn.getByRole('button', {name: 'View bag', exact: true}).click();
+  await expect(
+    page.getByRole('button', {name: 'Confirm demo order'}),
+  ).toBeVisible();
+  const pendingOrders = await (
+    await page.request.get(app.url + '/api/orders')
+  ).json();
+  assert.deepEqual(
+    pendingOrders.orders,
+    [],
+    'An accepted chat suggestion still needs checkout',
+  );
+  await page.getByRole('button', {name: 'Close', exact: true}).click();
   await openMenu(page);
   const filters = page.locator('[data-category]');
   assert.ok((await filters.count()) >= 9);
@@ -309,6 +434,21 @@ try {
     await firstCard.locator('[data-dish]').first().click();
     await expect(phone.getByRole('dialog')).toBeVisible();
     await phone.getByRole('button', {name: 'Close', exact: true}).click();
+    await expect(phone.getByRole('dialog')).toHaveCount(0);
+    const meal = menu.find((dish) => dish.id === picks.answer.dishIds[0]);
+    await verifyAcceptedDish(
+      phone,
+      meal.id,
+      meal.name,
+      'Let’s do it',
+      width === 390 ? sendAcrossReload : sendTurn,
+    );
+    // Manual cart controls continue to work alongside conversational selection.
+    await phone
+      .locator('#chat-log [data-add="' + meal.id + '"]')
+      .last()
+      .click();
+    await expect(phone.locator('.bag-button b')).toHaveText('2');
     await openMenu(phone);
     await snapshot(phone, `mobile-${width}-menu`);
     await phone.locator('.dish-image').first().click();

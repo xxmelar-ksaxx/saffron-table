@@ -497,3 +497,267 @@ test('a price follow-up acknowledges both the requested ceiling and the verified
   assert.ok(r.reply.includes(dish.name + ' is $' + dish.price));
   assert.match(r.reply, /under your \$15 limit/);
 });
+
+const assistantTurn = (r) => ({
+  role: 'assistant',
+  text: r.reply,
+  dishIds: r.dishIds,
+  offerDishId: r.offerDishId,
+  bagAction: r.bagAction,
+  awaitingSelection: r.awaitingSelection,
+});
+
+test('accepts the named lead recommendation, leaves checkout to the diner, and advances the conversation', async () => {
+  const input = { context: friday };
+  const offer = await talk('I like chicken.', input);
+  assert.equal(offer.offerDishId, 'shish-tawook');
+  assert.ok(offer.dishIds.length > 1);
+  assert.doesNotMatch(offer.reply, /\. Features /);
+  const messages = [assistantTurn(offer)];
+  for (const text of [
+    'let us do it',
+    'Let’s do it here.',
+    "That sounds lovely; I'll go with your recommendation.",
+  ]) {
+    const selected = await talk(text, { ...input, messages });
+    assert.deepEqual(selected.bagAction, {
+      type: 'add',
+      dishId: 'shish-tawook',
+      quantity: 1,
+    });
+    assert.match(selected.reply, /Shish Tawook.*bag.*anything else\?/i);
+    assert.deepEqual(selected.dishIds, []);
+    assert.equal(selected.offerDishId, null);
+  }
+  const preselected = {
+    ...input,
+    messages,
+    bagItems: [{ dishId: 'shish-tawook', quantity: 1 }],
+  };
+  const already = await talk('let us do it', preselected);
+  assert.equal(already.bagAction, null);
+  assert.match(already.reply, /Shish Tawook is already in your bag/);
+  assert.deepEqual((await talk('Add another', preselected)).bagAction, {
+    type: 'add',
+    dishId: 'shish-tawook',
+    quantity: 1,
+  });
+  assert.equal(
+    (await talk('Add two Shish Tawook', preselected)).bagAction?.quantity,
+    2,
+  );
+  assert.deepEqual(
+    (
+      await talk('No thanks', {
+        ...preselected,
+        messages: [...messages, assistantTurn(already)],
+      })
+    ).bagAction,
+    { type: 'review' },
+  );
+  assert.equal(
+    (
+      await talk('Add another', {
+        ...preselected,
+        messages: [...messages, assistantTurn(already)],
+      })
+    ).bagAction?.quantity,
+    1,
+  );
+  assert.equal(
+    (await talk('the second one', { ...input, messages })).bagAction?.dishId,
+    offer.dishIds[1],
+  );
+  assert.equal(
+    (
+      await talk('I generally dislike Shish Tawook.', {
+        ...preselected,
+        messages: [...messages, assistantTurn(already)],
+      })
+    ).bagAction,
+    null,
+  );
+  const acceptance = await talk('let us do it', { ...input, messages });
+  const continued = {
+    ...input,
+    bagItems: [{ dishId: 'shish-tawook', quantity: 1 }],
+    messages: [...messages, assistantTurn(acceptance)],
+  };
+  for (const text of ['yes', 'let us do it', 'okay thanks']) {
+    const r = await talk(text, continued);
+    assert.equal(r.bagAction, null);
+    assert.deepEqual(r.dishIds, []);
+    if (text === 'yes') assert.match(r.reply, /what else/i);
+  }
+  for (const text of ['Nothing else', 'no thanks', "That's all, thank you."]) {
+    const r = await talk(text, continued);
+    assert.deepEqual(r.bagAction, { type: 'review' });
+    assert.deepEqual(r.dishIds, []);
+    assert.match(r.reply, /review/i);
+  }
+  assert.equal(
+    (await talk("That's all.", { ...continued, bagItems: [] })).bagAction,
+    null,
+  );
+});
+
+test('legacy offers work; neutral cards and ambiguous choices clarify and can be answered by ordinal', async () => {
+  const displayed = ['shish-tawook', 'lemon-chicken-bowl', 'chicken-caesar'];
+  const legacy = {
+    role: 'assistant',
+    dishIds: displayed,
+    text: 'I’ll remember that you enjoy chicken. I’d suggest Shish Tawook at $18. Features chicken with yogurt.',
+  };
+  assert.equal(
+    (await talk('go for it', { messages: [legacy] })).bagAction?.dishId,
+    'shish-tawook',
+  );
+  const cards = {
+    role: 'assistant',
+    displayOnly: true,
+    dishIds: displayed,
+    text: 'The recent dish cards',
+  };
+  const vague = await talk('let us do it', { messages: [cards] });
+  assert.equal(vague.bagAction, null);
+  assert.equal(vague.awaitingSelection, true);
+  assert.deepEqual(vague.dishIds, []);
+  const clarified = await talk('the second one', {
+    messages: [cards, assistantTurn(vague)],
+  });
+  assert.deepEqual(clarified.bagAction, {
+    type: 'add',
+    dishId: 'lemon-chicken-bowl',
+    quantity: 1,
+  });
+  const offTopic = {
+    role: 'assistant',
+    text: 'What do you like?',
+    offerDishId: null,
+    dishIds: [],
+  };
+  assert.equal(
+    (await talk('let us do it', { messages: [legacy, offTopic, cards] }))
+      .bagAction,
+    null,
+  );
+  const split = {
+    role: 'assistant',
+    text: 'I’d suggest Shish Tawook or Chicken Caesar.',
+    dishIds: displayed,
+  };
+  assert.equal(
+    (await talk('let us do it', { messages: [split] })).bagAction,
+    null,
+  );
+});
+
+test('explicit choices respect limits, ingredients, quantity and the difference between a request and a question', async () => {
+  const offer = await talk('I like chicken.', { context: friday });
+  const input = { context: friday, messages: [assistantTurn(offer)] };
+  const next = (text) => talk(text, input);
+  assert.deepEqual((await next('Can I have that?')).bagAction, {
+    type: 'add',
+    dishId: offer.offerDishId,
+    quantity: 1,
+  });
+  assert.deepEqual((await next('Add two Shish Tawook')).bagAction, {
+    type: 'add',
+    dishId: offer.offerDishId,
+    quantity: 2,
+  });
+  assert.equal((await next('Add Shish Tawook at $18')).bagAction?.quantity, 1);
+  for (const text of [
+    'Do not add it',
+    'I’ll take it if the sauce is dairy free',
+    'I’ll have Shish Tawook without yogurt',
+    'Add the first and second one',
+    'I’ll take a cheeseburger',
+    'How much is the first one?',
+  ]) {
+    assert.equal((await next(text)).bagAction, null, text);
+  }
+  assert.equal(
+    (
+      await talk('let us do it', {
+        ...input,
+        preferences: { rules: [{ field: 'allergen', value: 'milk' }] },
+      })
+    ).bagAction,
+    null,
+  );
+  assert.equal(
+    (
+      await talk('let us do it', {
+        ...input,
+        constraints: { rules: [{ field: 'budget', value: 12 }] },
+      })
+    ).bagAction,
+    null,
+  );
+  assert.equal(
+    (
+      await talk('let us do it', {
+        ...input,
+        bagItems: [{ dishId: 'shish-tawook', quantity: 20 }],
+      })
+    ).bagAction,
+    null,
+  );
+  const count = await next('Add 21 Shish Tawook');
+  assert.equal(count.bagAction, null);
+  assert.equal(count.awaitingSelection, true);
+  assert.equal(
+    (
+      await talk('two please', {
+        ...input,
+        messages: [...input.messages, assistantTurn(count)],
+      })
+    ).bagAction?.quantity,
+    2,
+  );
+});
+
+test('the provider can interpret an indirect acceptance but cannot nominate an unsupported dish or invent an offer', async (t) => {
+  t.mock.method(
+    globalThis,
+    'fetch',
+    async () =>
+      new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  intent: 'accept',
+                  selectionRef: 'offer',
+                  focus: ['lamb-chops'],
+                  actions: [],
+                }),
+              },
+            },
+          ],
+        }),
+      ),
+  );
+  const recommendation = {
+    role: 'assistant',
+    text: 'How about Shish Tawook?',
+    offerDishId: 'shish-tawook',
+    dishIds: ['shish-tawook', 'lamb-chops'],
+  };
+  const input = { apiKey: 'test', messages: [recommendation] };
+  assert.equal(
+    (await talk('I’m sold on the one you picked.', input)).bagAction?.dishId,
+    'shish-tawook',
+  );
+  assert.equal(
+    (
+      await talk('I’m sold on the one you picked.', {
+        ...input,
+        messages: [{ ...recommendation, offerDishId: null }],
+      })
+    ).bagAction,
+    null,
+  );
+});

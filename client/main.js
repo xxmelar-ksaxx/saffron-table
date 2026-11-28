@@ -43,6 +43,8 @@ const store = {
   chatLoaded: false,
   draft: '',
   cart: {},
+  bagReceipts: {},
+  lastCheckout: null,
   orderKey: null,
   checkingOut: false,
   showSuccess: null,
@@ -99,25 +101,52 @@ function announce(text) {
   toastTimer = setTimeout(() => toastBox.classList.remove('visible'), 2600);
 }
 async function api(path, data) {
+  const identityRevision = loadingRevision;
   const response = await fetch('/api/' + path, {
     method: data === undefined ? 'GET' : 'POST',
     credentials: 'same-origin',
     headers: data === undefined ? {} : { 'Content-Type': 'application/json' },
-    body: data === undefined ? undefined : JSON.stringify(data),
+    body:
+      data === undefined
+        ? undefined
+        : JSON.stringify(
+            store.user && path !== 'login'
+              ? { expectedEmail: store.user.email, ...data }
+              : data,
+          ),
   });
   const body = await response.json().catch(() => ({}));
   if (!response.ok) {
-    if (response.status === 401 && store.user) signOutLocal();
-    throw new Error(
+    if (
+      response.status === 401 &&
+      store.user &&
+      identityRevision === loadingRevision
+    )
+      signOutLocal();
+    const error = new Error(
       body.error ||
         'The kitchen couldn’t complete that request. Please try again.',
     );
+    error.status = response.status;
+    throw error;
   }
   return body;
 }
-function safeGet(key) {
+async function syncAccountAfterConflict(error, revision) {
+  if (error.status !== 409 || revision !== loadingRevision) return;
+  const session = await api('me').catch(() => null);
+  if (
+    !session ||
+    revision !== loadingRevision ||
+    session.user?.email === store.user?.email
+  )
+    return;
+  signOutLocal();
+  if (session.user) attachUser(session.user);
+}
+function safeGet(key, space = 'localStorage') {
   try {
-    return JSON.parse(localStorage.getItem(key) || 'null');
+    return JSON.parse(window[space].getItem(key) || 'null');
   } catch {
     return null;
   }
@@ -125,21 +154,74 @@ function safeGet(key) {
 function cartKey() {
   return 'saffron.table.cart.' + store.user.email.toLowerCase();
 }
+function requestId() {
+  return (
+    crypto.randomUUID?.() ||
+    Array.from(crypto.getRandomValues(new Uint8Array(16)), (n) =>
+      n.toString(16).padStart(2, '0'),
+    ).join('')
+  );
+}
+function bagItems() {
+  return Object.entries(store.cart).map(([dishId, quantity]) => ({
+    dishId,
+    quantity,
+  }));
+}
+let volatileCart = false;
 function saveCart() {
   if (!store.user) return;
   try {
     localStorage.setItem(
       cartKey(),
-      JSON.stringify({ items: store.cart, orderKey: store.orderKey }),
+      JSON.stringify({
+        items: store.cart,
+        orderKey: store.orderKey,
+        receipts: store.bagReceipts,
+        lastCheckout: store.lastCheckout,
+      }),
     );
-  } catch {}
+    volatileCart = false;
+  } catch {
+    volatileCart = true;
+  }
 }
-function loadCart() {
+function loadCart(reset = false) {
+  if (reset) volatileCart = false;
+  if (volatileCart) return;
   const saved = safeGet(cartKey());
+  if (!saved && !reset) return;
   store.cart = {};
   store.orderKey = saved?.orderKey || null;
+  store.lastCheckout = saved?.lastCheckout || null;
+  store.bagReceipts = saved?.receipts || {};
   for (const [id, q] of Object.entries(saved?.items || {}))
     if (byId(id) && Number.isInteger(q) && q > 0 && q <= 20) store.cart[id] = q;
+}
+// Serialize changes from different tabs, and reread the current bag inside the lock.
+function withCart(update) {
+  const version = loadingRevision;
+  const run = () => {
+    if (!store.user || version !== loadingRevision) return;
+    loadCart();
+    return update();
+  };
+  return navigator.locks?.request
+    ? navigator.locks.request(cartKey(), run)
+    : Promise.resolve(run());
+}
+function refreshBag() {
+  renderBagCount();
+  if (activeDialog?.type === 'bag') renderOverlay();
+}
+function pendingKey() {
+  return cartKey() + '.pending-chat';
+}
+function savePendingChat(pending) {
+  try {
+    if (pending) sessionStorage.setItem(pendingKey(), JSON.stringify(pending));
+    else sessionStorage.removeItem(pendingKey());
+  } catch {}
 }
 function setContext() {
   const now = new Date(),
@@ -291,10 +373,21 @@ function chatMessage(m) {
     m.context &&
     (m.context.day !== store.ctx.day || m.context.slot !== store.ctx.slot);
   const contextLabel = previous ? ' · ' + escape(contextText(m.context)) : '';
+  let messageText = m.text;
+  if (!mine && m.bagAction?.type === 'add') {
+    if (Object.hasOwn(store.bagReceipts, m.requestId)) {
+      messageText = store.bagReceipts[m.requestId] || m.text;
+    } else {
+      const dish = byId(m.bagAction.dishId);
+      messageText = dish
+        ? 'You chose ' + dish.name + ' on an earlier visit.'
+        : 'You selected a dish earlier.';
+    }
+  }
   return `<div class="message ${mine ? 'mine' : 'theirs'}">
     <span class="message-label">${mine ? '' : `<span class="signature-icon">${icon('bloom', 15)}</span>`}${mine ? 'You' : 'Saffron'}${contextLabel}</span>
-    <div class="message-text">${escape(m.text)}</div>
-    ${mine ? '' : chatDishGroup(m.dishIds || [], m.reasons, m === store.messages.at(-1))}
+    <div class="message-text">${escape(messageText)}</div>
+    ${!mine && m.bagAction ? `<button type="button" class="reply-bag" data-action="bag">${icon('bag', 16)} View bag</button>` : mine ? '' : chatDishGroup(m.dishIds || [], m.reasons, m === store.messages.at(-1))}
     </div>`;
 }
 
@@ -304,7 +397,7 @@ function chatContents() {
     ${!store.chatLoaded && !store.chatError ? loading('Opening conversation…') : ''}
     ${opening ? welcomeMessage() : store.messages.map(chatMessage).join('')}
     ${store.chatSending ? `<div class="thinking" role="status"><i></i><i></i><i></i><span>Saffron is thinking</span></div>` : ''}
-    ${store.chatError ? errorBlock(store.chatError, store.chatLoaded ? 'retry-chat' : 'retry-history-chat', store.chatLoaded ? 'Retry message' : 'Reload chat') : ''}
+    ${store.chatError ? errorBlock(store.chatError, store.chatLoaded ? 'retry-chat' : 'retry-history-chat', store.chatLoaded && lastChat ? 'Retry message' : 'Reload chat') : ''}
     </div>`;
 }
 
@@ -484,51 +577,150 @@ async function fetchChat() {
     if (version !== loadingRevision) return;
     store.messages = data.messages || [];
     store.chatLoaded = true;
+    const pending = safeGet(pendingKey(), 'sessionStorage');
+    if (
+      pending?.body?.expectedEmail === store.user.email &&
+      pending.body.requestId &&
+      pending.body.text
+    ) {
+      lastChat = pending;
+      await sendChat(pending.body.text, true);
+    }
   } catch (e) {
     if (version !== loadingRevision) return;
     store.chatError = e.message;
   }
   renderChat();
 }
+function createChatRequest(text) {
+  loadCart();
+  const group = Array.from(
+    document.querySelectorAll('#chat-log .chat-dishes'),
+  ).at(-1);
+  const displayedDishIds = Array.from(
+    group?.querySelectorAll('[data-suggested-id]') || [],
+    (card) => card.dataset.suggestedId,
+  );
+  return {
+    lastCheckout: store.lastCheckout,
+    body: {
+      requestId: requestId(),
+      text,
+      context: { ...store.ctx },
+      displayedDishIds,
+      bagItems: bagItems(),
+      expectedEmail: store.user.email,
+    },
+  };
+}
+function applyChatAction({ body, lastCheckout }, response) {
+  const action = response.bagAction;
+  if (action?.type !== 'add') return;
+  return withCart(() => {
+    if (Object.hasOwn(store.bagReceipts, body.requestId)) return;
+    const dish = byId(action.dishId);
+    const before =
+      body.bagItems.find((item) => item.dishId === action.dishId)?.quantity ||
+      0;
+    const now = store.cart[action.dishId] || 0;
+    let note = '';
+    if (store.lastCheckout !== lastCheckout || store.checkingOut) {
+      note =
+        'Checkout changed your bag while we were chatting. Would you like to choose something for your next order?';
+    } else if (
+      !dish ||
+      !Number.isInteger(action.quantity) ||
+      action.quantity < 1
+    ) {
+      note = 'I couldn’t add that selection. Which dish would you like?';
+    } else if (now < before) {
+      note =
+        'I see you adjusted ' +
+        dish.name +
+        ' in your bag. Would you like anything else?';
+    } else if (now >= before + action.quantity) {
+      note =
+        dish.name + ' is already in your bag. Would you like anything else?';
+    } else if (before + action.quantity > 20) {
+      note =
+        'You can add up to 20 of each dish. How many ' +
+        dish.name +
+        ' would you like?';
+    } else {
+      store.cart[dish.id] = before + action.quantity;
+      store.orderKey = null;
+    }
+    store.bagReceipts[body.requestId] = note;
+    // The active transcript retains 60 turns; older receipts can expire.
+    store.bagReceipts = Object.fromEntries(
+      Object.entries(store.bagReceipts).slice(-120),
+    );
+    saveCart();
+    refreshBag();
+  });
+}
 async function sendChat(text, retry = false) {
   text = String(text || '')
     .trim()
     .slice(0, 1600);
   if (!text || store.chatSending || !store.chatLoaded || !store.user) return;
+  // A transport error can arrive after the server saved the reply. Resolve
+  // that same request before interpreting another message or changing the bag.
+  if (lastChat && !retry) {
+    announce('Retry your last message first, or start a new chat.');
+    return;
+  }
+  const request = retry && lastChat ? lastChat : createChatRequest(text);
+  const { body } = request;
   store.chatSending = true;
   store.chatError = '';
   store.draft = '';
   const version = loadingRevision;
-  const context =
-    retry && lastChat ? lastChat.message.context : { ...store.ctx };
-  const group = Array.from(
-    document.querySelectorAll('#chat-log .chat-dishes'),
-  ).at(-1);
-  const displayedDishIds =
-    retry && lastChat
-      ? lastChat.displayedDishIds
-      : Array.from(
-          group?.querySelectorAll('[data-suggested-id]') || [],
-          (card) => card.dataset.suggestedId,
-        );
-  if (retry && lastChat && store.messages.at(-1) === lastChat.message)
-    store.messages.pop();
-  const message = { role: 'user', text, context };
-  store.messages.push(message);
-  lastChat = { text, message, displayedDishIds };
+  if (
+    !store.messages.some(
+      (m) => m.role === 'user' && m.requestId === body.requestId,
+    )
+  ) {
+    store.messages.push({
+      role: 'user',
+      text: body.text,
+      context: body.context,
+      requestId: body.requestId,
+    });
+  }
+  lastChat = request;
+  savePendingChat(request);
   renderChat(true);
   try {
-    const r = await api('chat', { text, context, displayedDishIds });
+    const r = await api('chat', body);
     if (version !== loadingRevision) return;
-    store.messages.push({
+    if (r.requestId !== body.requestId)
+      throw new Error(
+        'I couldn’t verify that reply. Please retry your message.',
+      );
+    await applyChatAction(request, r);
+    if (version !== loadingRevision) return;
+    const reply = {
       role: 'assistant',
       text: r.reply,
       dishIds: r.dishIds || [],
       reasons: r.reasons || {},
-      context,
-    });
+      context: body.context,
+      requestId: body.requestId,
+      bagAction: r.bagAction || null,
+      offerDishId: r.offerDishId || null,
+    };
+    const previous = store.messages.findIndex(
+      (m) => m.role === 'assistant' && m.requestId === body.requestId,
+    );
+    if (previous < 0) store.messages.push(reply);
+    else store.messages[previous] = reply;
     lastChat = null;
-    if (context.day === store.ctx.day && context.slot === store.ctx.slot) {
+    savePendingChat(null);
+    if (
+      body.context.day === store.ctx.day &&
+      body.context.slot === store.ctx.slot
+    ) {
       ++recRevision;
       store.recs = {
         dishIds: r.dishIds || [],
@@ -540,11 +732,21 @@ async function sendChat(text, retry = false) {
       renderPicks();
     }
   } catch (e) {
-    if (version === loadingRevision) store.chatError = e.message;
+    if (version === loadingRevision) {
+      if (e.status === 400 || e.status === 409) {
+        lastChat = null;
+        savePendingChat(null);
+        store.messages = store.messages.filter(
+          (m) => m.requestId !== body.requestId || m.role !== 'user',
+        );
+      }
+      store.chatError = e.message;
+      await syncAccountAfterConflict(e, version);
+    }
   } finally {
     if (version === loadingRevision) {
       store.chatSending = false;
-      renderChat();
+      renderChat(true);
     }
   }
 }
@@ -560,6 +762,7 @@ async function newChat() {
     store.draft = '';
     store.chatError = '';
     lastChat = null;
+    savePendingChat(null);
     requestRecs();
   } catch (e) {
     if (version === loadingRevision) announce(e.message);
@@ -614,7 +817,7 @@ function attachUser(user) {
   store.draft = '';
   lastChat = null;
   setContext();
-  loadCart();
+  loadCart(true);
   requestRecs();
   fetchChat();
   render();
@@ -648,20 +851,22 @@ async function boot() {
 }
 
 function changeCart(id, delta) {
-  if (store.checkingOut || !byId(id)) return;
-  const current = store.cart[id] || 0,
-    newCount = Math.max(0, Math.min(20, current + delta));
-  if (newCount === current) {
-    if (current === 20) announce('Maximum 20 of each dish per order.');
-    return;
-  }
-  if (newCount) store.cart[id] = newCount;
-  else delete store.cart[id];
-  store.orderKey = null;
-  saveCart();
-  renderBagCount();
-  if (activeDialog?.type === 'bag') renderOverlay();
-  else if (delta > 0) announce(byId(id).name + ' added to your bag');
+  if (!store.user || store.checkingOut || !byId(id)) return;
+  return withCart(() => {
+    const current = store.cart[id] || 0;
+    const newCount = Math.max(0, Math.min(20, current + delta));
+    if (newCount === current) {
+      if (current === 20) announce('Maximum 20 of each dish per order.');
+      return;
+    }
+    if (newCount) store.cart[id] = newCount;
+    else delete store.cart[id];
+    store.orderKey = null;
+    saveCart();
+    refreshBag();
+    if (activeDialog?.type !== 'bag' && delta > 0)
+      announce(byId(id).name + ' added to your bag');
+  });
 }
 function closeOverlay(immediate = false) {
   clearTimeout(successTimer);
@@ -798,30 +1003,38 @@ function stepHero(direction) {
 async function confirmOrder() {
   if (!store.user || !count() || store.checkingOut) return;
   const v = loadingRevision;
+  const context = { ...store.ctx };
+  const reviewedItems = bagItems();
   store.checkingOut = true;
   activeDialog.error = '';
-  store.orderKey ||=
-    globalThis.crypto.randomUUID?.() ||
-    Array.from(crypto.getRandomValues(new Uint8Array(16)), (n) =>
-      n.toString(16).padStart(2, '0'),
-    ).join('');
-  saveCart();
   renderOverlay();
   try {
-    const { order } = await api('orders', {
-      context: { ...store.ctx },
-      items: Object.entries(store.cart).map(([dishId, quantity]) => ({
-        dishId,
-        quantity,
-      })),
-      requestId: store.orderKey,
+    const order = await withCart(async () => {
+      if (
+        !count() ||
+        reviewedItems.length !== Object.keys(store.cart).length ||
+        reviewedItems.some((item) => store.cart[item.dishId] !== item.quantity)
+      )
+        throw new Error(
+          'Your bag changed. Please review it before confirming.',
+        );
+      store.orderKey ||= requestId();
+      saveCart();
+      const result = await api('orders', {
+        context,
+        items: bagItems(),
+        requestId: store.orderKey,
+      });
+      if (v !== loadingRevision) return;
+      store.cart = {};
+      store.lastCheckout = result.order.id;
+      store.orderKey = null;
+      saveCart();
+      return result.order;
     });
     if (v !== loadingRevision) return;
     store.checkingOut = false;
     store.showSuccess = order;
-    store.cart = {};
-    store.orderKey = null;
-    saveCart();
     renderBagCount();
     if (store.history)
       store.history = [
@@ -837,8 +1050,10 @@ async function confirmOrder() {
   } catch (e) {
     if (v === loadingRevision) {
       store.checkingOut = false;
+      renderBagCount();
       if (activeDialog?.type === 'bag') activeDialog.error = e.message;
       renderOverlay();
+      await syncAccountAfterConflict(e, v);
     }
   }
 }
@@ -923,7 +1138,7 @@ document.addEventListener('click', (event) => {
       closeOverlay();
       break;
     case 'retry-chat':
-      if (lastChat) sendChat(lastChat.text, true);
+      if (lastChat) sendChat(lastChat.body.text, true);
       else fetchChat();
       break;
     case 'retry-history-chat':
@@ -1005,8 +1220,10 @@ document.addEventListener('change', (e) => {
   const key = e.target.dataset.context;
   if (!['day', 'slot'].includes(key)) return;
   store.ctx = { ...store.ctx, [key]: e.target.value };
-  store.orderKey = null;
-  saveCart();
+  withCart(() => {
+    store.orderKey = null;
+    saveCart();
+  });
   store.recs = null;
   renderChat();
   requestRecs();
@@ -1105,4 +1322,10 @@ document.addEventListener(
   },
   true,
 );
+window.addEventListener('storage', (event) => {
+  if (store.user && event.key === cartKey()) {
+    loadCart();
+    refreshBag();
+  }
+});
 boot();

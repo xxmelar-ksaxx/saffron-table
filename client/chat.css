@@ -245,6 +245,22 @@
   overflow-wrap: anywhere;
   line-height: 1.55;
 }
+.reply-bag {
+  display: inline-flex;
+  width: fit-content;
+  align-items: center;
+  gap: 0.45rem;
+  margin-top: 0.6rem;
+  padding: 0.45rem 0.8rem;
+  color: var(--forest);
+  background: var(--white);
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  font: 600 0.9rem var(--sans);
+}
+.reply-bag:hover {
+  background: var(--sage);
+}
 .message .chat-dishes {
   margin-top: 0.75rem;
 }

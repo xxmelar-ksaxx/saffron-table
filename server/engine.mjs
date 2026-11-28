@@ -4,6 +4,7 @@ import {
   hasAllergen,
   norm,
   parseConversation,
+  refersToOffer,
   validAction,
 } from './interpret.mjs';
 
@@ -638,6 +639,274 @@ const mealConversation = {
   dinner: { hello: 'Good evening!', occasion: 'dinner' },
   late: { hello: 'Hi there!', occasion: 'late-night bite' },
 };
+function focalOffer(message, menu) {
+  if (!message || message.displayOnly) return null;
+  const cards = message.dishIds || [];
+  if (Object.hasOwn(message, 'offerDishId'))
+    return cards.includes(message.offerDishId) ? message.offerDishId : null;
+  // Older transcripts have no offer marker. Recognize a single, explicitly
+  // recommended dish in the prose, never just the first card in a carousel.
+  const text = norm(message.text ?? message.reply ?? message.content);
+  if (
+    !/\b(?:id (?:suggest|pick|try|go with|recommend)|i recommend|how about|lowest priced match is)\b/.test(
+      text,
+    )
+  )
+    return null;
+  const named = menu.filter(
+    (d) => cards.includes(d.id) && containsTerm(text, d.name),
+  );
+  return named.length === 1 ? named[0].id : null;
+}
+const quantities = [
+  'zero',
+  'one',
+  'two',
+  'three',
+  'four',
+  'five',
+  'six',
+  'seven',
+  'eight',
+  'nine',
+  'ten',
+  'eleven',
+  'twelve',
+  'thirteen',
+  'fourteen',
+  'fifteen',
+  'sixteen',
+  'seventeen',
+  'eighteen',
+  'nineteen',
+  'twenty',
+];
+function requestedQuantity(text, defaultCount = 1) {
+  // Prices quoted back to the assistant are never serving counts.
+  text = text.replace(
+    /\$\s*\d+(?:\.\d{1,2})?|\b\d+(?:\.\d{1,2})?\s*(?:dollars?|usd)\b/gi,
+    ' ',
+  );
+  if (
+    /[-−]\s*\d|\d[./-]\d|\b(?:half|dozen|couple|pair|double|triple|few|several|hundred|thousand|thirty|forty|fifty|sixty|seventy|eighty|ninety|minus|negative|each|both)\b/i.test(
+      text,
+    )
+  )
+    return null;
+  const words = norm(text).replace(
+    /\b(?:first|second|third|last) one\b|\b(?:number|option|dish|card) [1-3]\b/g,
+    '',
+  );
+  const counts = words
+    .split(' ')
+    .filter((w) => /^\d+$/.test(w) || quantities.includes(w));
+  if (!counts.length) return defaultCount;
+  const value = /^\d+$/.test(counts[0])
+    ? Number(counts[0])
+    : quantities.indexOf(counts[0]);
+  return counts.length === 1 && value >= 1 && value <= 20 ? value : null;
+}
+function respondToBag({
+  plan,
+  text,
+  messages,
+  menu,
+  bagItems,
+  state,
+  context,
+}) {
+  const lastTurn = messages.findLast(
+    (m) => m.role === 'assistant' && !m.displayOnly,
+  );
+  const cards =
+    messages.findLast((m) => m.role === 'assistant' && m.dishIds?.length)
+      ?.dishIds || [];
+  const words = norm(text);
+  const askedAnythingElse =
+    lastTurn?.bagAction?.type === 'add' ||
+    /would you like (?:anything|something) else\?$/i.test(lastTurn?.text || '');
+  if (
+    plan.intent === 'finish' ||
+    (plan.intent === 'decline' && askedAnythingElse)
+  ) {
+    return bagItems.length
+      ? {
+          reply: 'You’re all set. Here’s your bag to review when you’re ready.',
+          bagAction: { type: 'review' },
+        }
+      : {
+          reply: 'Your bag is empty. I’m here if you’d like to pick something.',
+        };
+  }
+  if (plan.intent === 'decline')
+    return {
+      reply: 'Of course. Just let me know if you’d like something different.',
+    };
+  if (
+    /\b(?:if|unless|without|except|hold|remove|instead of|maybe|might|wouldnt|dont|no|not|allergic|allergy|under|below|at most|less than|up to)\b/.test(
+      words,
+    ) ||
+    (/\b(?:is|does|would|what|how)\b/.test(words) &&
+      text.includes('?') &&
+      !/^(?:can|could|would) you (?:please )?(?:add|put)\b/.test(words))
+  ) {
+    return {
+      reply:
+        'Let’s check that first. What should I keep in mind before adding the dish?',
+    };
+  }
+  const positions = [
+    ...words.matchAll(
+      /\b(first|second|third|last)\b|\b(?:number|option|card|dish) ([1-3])\b/g,
+    ),
+  ];
+  const names = menu.filter(
+    (d) => containsTerm(words, d.name) || containsTerm(words, d.id),
+  );
+  if (
+    positions.length > 1 ||
+    names.length > 1 ||
+    (/\b(?:and|plus|along with|as well as|either|or)\b/.test(words) &&
+      !refersToOffer(text))
+  )
+    return {
+      reply: 'Which single dish would you like me to add first?',
+      awaitingSelection: true,
+    };
+  const [position] = positions;
+  const wantsMore = /\b(?:another|one more|one extra)\b/.test(words);
+  let acceptsOffer = false;
+  let chosenId = names[0]?.id;
+  if (position) {
+    const n = position[2]
+      ? Number(position[2]) - 1
+      : position[1] === 'last'
+        ? cards.length - 1
+        : ['first', 'second', 'third'].indexOf(position[1]);
+    chosenId = !chosenId || chosenId === cards[n] ? cards[n] : null;
+  } else if (!chosenId) {
+    // An abbreviated name must resolve uniquely in the menu; trust neither
+    // the first card nor an inferred model ID as evidence of that choice.
+    const titleWords = new Set(
+      menu
+        .flatMap((d) => norm(d.name).split(' '))
+        .filter((w) => w.length >= 3 && !['with', 'and', 'the'].includes(w)),
+    );
+    const namedWords = words.split(' ').filter((w) => titleWords.has(w));
+    const partial = namedWords.length
+      ? menu.filter((d) => namedWords.every((w) => containsTerm(d.name, w)))
+      : [];
+    if (namedWords.length) {
+      const visible = partial.filter((d) => cards.includes(d.id));
+      chosenId =
+        partial.length === 1
+          ? partial[0].id
+          : visible.length === 1
+            ? visible[0].id
+            : null;
+    } else if (
+      lastTurn?.awaitingSelection &&
+      /^how many servings of /i.test(lastTurn.text || '') &&
+      requestedQuantity(text, null)
+    ) {
+      chosenId = menu.find((d) => containsTerm(lastTurn.text, d.name))?.id;
+    } else if (wantsMore && askedAnythingElse) {
+      chosenId =
+        lastTurn.bagAction?.dishId ??
+        menu.find(
+          (d) =>
+            containsTerm(lastTurn.text, d.name) &&
+            bagItems.some((i) => i.dishId === d.id),
+        )?.id;
+    } else if (
+      refersToOffer(text) ||
+      plan.selectionRef === 'offer' ||
+      wantsMore
+    ) {
+      if (askedAnythingElse || lastTurn?.bagAction?.type === 'review')
+        return { reply: 'What else would you like?', awaitingSelection: true };
+      acceptsOffer = true;
+      chosenId = focalOffer(lastTurn, menu);
+      if (
+        !chosenId &&
+        lastTurn?.dishIds?.length === 1 &&
+        /\b(?:have|take|add|order|do it)\b/.test(words)
+      )
+        chosenId = lastTurn.dishIds[0];
+    }
+  }
+  const dish = menu.find((d) => d.id === chosenId);
+  if (!dish) {
+    const choices = cards
+      .map((id) => menu.find((d) => d.id === id)?.name)
+      .filter(Boolean);
+    return {
+      reply: choices.length
+        ? 'Which dish would you like me to add — ' +
+          new Intl.ListFormat('en-US', { type: 'disjunction' }).format(
+            choices,
+          ) +
+          '?'
+        : 'Which dish would you like me to add to your bag?',
+      awaitingSelection: true,
+    };
+  }
+  const effective = contextualRules(
+    state.preferences,
+    state.constraints,
+    context,
+  ).effective;
+  if (
+    !hardMatch(dish, effective) ||
+    (last(effective, 'spice')?.value === 'mild' && dish.spice > 1)
+  )
+    return {
+      reply:
+        dish.name +
+        ' doesn’t fit your current preferences or limits. Would you like another option?',
+    };
+  const quantity = requestedQuantity(text);
+  const current = bagItems.find((i) => i.dishId === dish.id)?.quantity || 0;
+  if (
+    acceptsOffer &&
+    current &&
+    !wantsMore &&
+    requestedQuantity(text, null) === null &&
+    quantity === 1
+  )
+    return {
+      reply:
+        dish.name + ' is already in your bag. Would you like anything else?',
+      awaitingSelection: true,
+    };
+  if (!quantity || quantity + current > 20)
+    return {
+      awaitingSelection: current < 20,
+      reply:
+        current >= 20
+          ? 'Your bag already has 20 servings of ' +
+            dish.name +
+            '. Would you like something else?'
+          : 'How many servings of ' +
+            dish.name +
+            ' would you like? There’s room for ' +
+            (20 - current) +
+            ' in your bag.',
+    };
+  return {
+    reply:
+      quantity === 1
+        ? 'I’ve added ' +
+          dish.name +
+          ' to your bag. Would you like anything else?'
+        : 'I’ve added ' +
+          quantity +
+          ' servings of ' +
+          dish.name +
+          ' to your bag. Would you like anything else?',
+    bagAction: { type: 'add', dishId: dish.id, quantity },
+  };
+}
 export async function converse(input) {
   const {
     menu,
@@ -648,6 +917,7 @@ export async function converse(input) {
     preferences = {},
     constraints = {},
     apiKey,
+    bagItems = [],
   } = input;
   const plan = await parseConversation({
     apiKey,
@@ -657,8 +927,14 @@ export async function converse(input) {
     context,
     preferences,
     constraints,
+    bagItems,
   });
-  const state = updateRules(preferences, constraints, plan.actions);
+  const bagTurn = ['accept', 'decline', 'finish'].includes(plan.intent);
+  const state = updateRules(
+    preferences,
+    constraints,
+    bagTurn ? [] : plan.actions,
+  );
   const daypart = mealConversation[context.slot] ?? mealConversation.lunch;
   const occasion = [context.day, daypart.occasion].filter(Boolean).join(' ');
   const exclude =
@@ -682,8 +958,25 @@ export async function converse(input) {
   );
   let picks = info.dishIds.map((id) => menu.find((d) => d.id === id));
   const changes = plan.actions.filter((a) => a.scope === 'saved');
-  let reply;
-  if (plan.intent === 'greeting') {
+  let reply,
+    offerDishId = null,
+    bagAction = null,
+    awaitingSelection = false;
+  if (bagTurn) {
+    picks = [];
+    const response = respondToBag({
+      plan,
+      text,
+      messages,
+      menu,
+      bagItems,
+      state,
+      context,
+    });
+    reply = response.reply;
+    bagAction = response.bagAction ?? null;
+    awaitingSelection = response.awaitingSelection ?? false;
+  } else if (plan.intent === 'greeting') {
     // Give the diner space to answer. Two appropriate examples are enough for a hello.
     picks = picks
       .filter((dish) => dish.slots.includes(context.slot))
@@ -810,7 +1103,9 @@ export async function converse(input) {
         ' at ' +
         money(first.price) +
         '. ' +
-        info.reasons[first.id];
+        (info.reasons[first.id].startsWith('Features ')
+          ? first.description
+          : info.reasons[first.id]);
     } else {
       reply =
         'For ' +
@@ -823,6 +1118,7 @@ export async function converse(input) {
     const featured = picks.find((d) =>
       info.reasons[d.id]?.includes('higher-priced option'),
     );
+    if (!featured || featured.id === first.id) offerDishId = first.id;
     if (featured && featured.id !== first.id)
       reply +=
         ' If you feel like a treat, ' +
@@ -831,7 +1127,7 @@ export async function converse(input) {
         money(featured.price) +
         '.';
   }
-  if (changes.length && plan.intent !== 'memory') {
+  if (!bagTurn && changes.length && plan.intent !== 'memory') {
     const updated = changes
       .filter((a) => a.op === 'set')
       .slice(-2)
@@ -847,6 +1143,9 @@ export async function converse(input) {
     ...state,
     reply,
     provider: plan.provider,
+    offerDishId,
+    bagAction,
+    awaitingSelection,
     dishIds,
     reasons: Object.fromEntries(dishIds.map((id) => [id, info.reasons[id]])),
     treatOffer: dishIds.includes(info.treatOffer?.dishId)
