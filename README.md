@@ -25,6 +25,7 @@ The server reads an existing `.env` in either this directory or its parent. Proc
 | `AWS_CLOUDFRONT_DOMAIN`, `AWS_S3_ROOT_PATH` | Public delivery base and object prefix for the menu photography |
 | `AWS_S3_ENDPOINT_URL`, `AWS_S3_ACCESS_KEY`, `AWS_S3_SECRET_KEY`, `AWS_S3_BUCKET_NAME`, `AWS_S3_BUCKET_REGION` | Used by the asset publishing script |
 | `PORT` | HTTP listening port |
+| `HTTP_BIND_ADDRESS` | Optional listening address. Set to `127.0.0.1` when Nginx runs on the same host. |
 
 ## Try the demo
 

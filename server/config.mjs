@@ -20,6 +20,7 @@ function cdnBase(domain, prefix) {
 }
 export const config = {
   port: Number(env.PORT || 3000),
+  bindAddress: env.HTTP_BIND_ADDRESS || undefined,
   database: env.MONGODB_DB_NAME,
   uri: env.MONGODB_URI,
   secret: env.ACCESS_TOKEN_SECRET,

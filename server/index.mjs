@@ -12,7 +12,7 @@ const client = new MongoClient(config.uri, {serverSelectionTimeoutMS: 10000});
 try {
   await client.connect();
   const app = await createApp({db: client.db(config.database), config});
-  const server = app.listen(config.port, () =>
+  const server = app.listen(config.port, config.bindAddress, () =>
     console.log(
       'Saffron Table is listening on http://localhost:' + config.port,
     ),
