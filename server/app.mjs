@@ -120,7 +120,21 @@ export async function createApp({db, config}) {
       .limit(200)
       .map(orderView)
       .toArray();
-    if (history.length === 200 && !history.some((order) => order.treat)) {
+    if (history.length < 200) return history;
+    // Keep the latest receipt for older meal windows without counting
+    // those isolated receipts as a representative sample for budgeting.
+    const contexts = Array.from(new Map(history.map(({context}) => [
+      context.day + '/' + context.slot, {'context.day': context.day, 'context.slot': context.slot},
+    ])).values());
+    const older = await orders.aggregate([
+      {$match: {email, $nor: contexts}},
+      {$sort: {createdAt: -1, _id: -1}},
+      {$group: {_id: {day: '$context.day', slot: '$context.slot'}, receipt: {$first: '$$ROOT'}}},
+      {$replaceWith: '$receipt'},
+      {$sort: {createdAt: -1, _id: -1}},
+    ]).toArray();
+    history.push(...older.map((receipt) => ({...orderView(receipt), recallOnly: true})));
+    if (!history.some((order) => order.treat)) {
       const marked = await orders.findOne(
         {email, 'treat.weekOf': {$type: 'string'}},
         {sort: {createdAt: -1}, projection: {treat: 1, createdAt: 1}},

@@ -156,8 +156,22 @@ test('one observation cannot create a budget band or a weekly treat rule', () =>
     orders: [makeOrder('lamb-chops', friday)],
   });
   assert.deepEqual(insights, [
-    'Your last dinner order included Rosemary Lamb Chops.',
+    'Your last Friday dinner order included Rosemary Lamb Chops.',
   ]);
+});
+test('one matching receipt leads a returning diner’s meal even outside catalog time tags', () => {
+  const monday = {day: 'Monday', slot: 'dinner'};
+  const orders = [makeOrder('harissa-salmon', friday), makeOrder('steak-flatbread', monday)];
+  const input = {menu, orders, context: monday};
+  const picks = recommend(input);
+  assert.equal(picks.dishIds[0], 'steak-flatbread');
+  assert.equal(picks.repeatDishId, 'steak-flatbread');
+  assert.ok(picks.insights.includes('Your last Monday dinner order included Steak Flatbread.'));
+  assert.equal(recommend({...input, context: friday}).repeatDishId, 'harissa-salmon');
+  assert.equal(recommend({...input, context: {...monday, slot: 'breakfast'}}).repeatDishId, null);
+  assert.equal(recommend({...input, context: {...monday, day: 'Tuesday'}}).previousMeal.occasion, 'dinner');
+  const restricted = recommend({...input, preferences: {rules: [{field: 'avoid', value: 'beef'}]}});
+  assert.ok(!restricted.dishIds.includes('steak-flatbread'));
 });
 test('an eligible last breakfast leads the opening cards despite a general chicken preference', () => {
   const breakfast = { day: 'Sunday', slot: 'breakfast' };

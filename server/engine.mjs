@@ -198,6 +198,7 @@ function percentile(sorted, p) {
   return sorted[lo] + (sorted[Math.ceil(pos)] - sorted[lo]) * (pos - lo);
 }
 function orderSample(order, byId) {
+  if (order.recallOnly) return null;
   const items = (order.items || []).filter(
     (i) =>
       i.dishId !== order.treat?.dishId &&
@@ -417,20 +418,19 @@ function rank(input, options = {}) {
     ctx,
     menu,
   );
-  // Confirmed orders arrive newest first. Use a recurring weekday pattern
-  // when established; otherwise remember the most recent meal in this slot.
+  // Receipts are observations. A single exact match is enough for recall.
   const sameSlot = orders.filter(
     (o) => o.context?.slot === ctx.slot && o.items?.length,
   );
-  const sameWeekday = sameSlot.filter((o) => o.context.day === ctx.day);
-  const previous = sameWeekday.length >= 2 ? sameWeekday[0] : sameSlot[0];
+  const sameWeekday = sameSlot.find((o) => o.context.day === ctx.day);
+  const previous = sameWeekday ?? sameSlot[0];
   const previousIds = (previous?.items || [])
     .map((item) => item.dishId)
     .filter((id) => menu.some((d) => d.id === id));
   const previousMeal = previousIds.length
     ? {
         occasion: [
-          previous !== sameSlot[0] ? ctx.day : null,
+          sameWeekday ? ctx.day : null,
           mealConversation[ctx.slot].occasion,
         ]
           .filter(Boolean)
@@ -581,8 +581,11 @@ function rank(input, options = {}) {
   }
   // Soft tastes and order history rank the appropriate daypart first. An explicit
   // dish reference spans the whole menu, as can a craving with no in-slot match.
-  const contextual = ranked.filter((item) =>
-    item.dish.slots.includes(ctx.slot),
+  // Catalog meal tags are defaults. Confirmed choices and explicitly
+  // meal-specific tastes are also evidence of what this diner eats here.
+  const contextual = ranked.filter(({ dish }) =>
+    dish.slots.includes(ctx.slot) || previousIds.includes(dish.id) ||
+    likes.some((rule) => rule.slot === ctx.slot && termMatches(dish, rule.value)),
   );
   const candidates =
     contextual.length && !options.focus?.length && !options.fullMenu
@@ -600,7 +603,7 @@ function rank(input, options = {}) {
     options.topic !== 'cheapest' &&
     candidates.find(
       ({ dish }) =>
-        dish.slots.includes(ctx.slot) && previousIds.includes(dish.id),
+        previousIds.includes(dish.id),
     );
   if (repeat) {
     candidates.splice(candidates.indexOf(repeat), 1);
@@ -662,6 +665,7 @@ function rank(input, options = {}) {
   const reasons = Object.fromEntries(results.map((s) => [s.dish.id, s.reason]));
   return {
     previousMeal,
+    mealDishIds: contextual.map(({ dish }) => dish.id),
     repeatDishId: repeat ? repeat.dish.id : null,
     dishIds: results.map((s) => s.dish.id),
     reasons,
@@ -1149,13 +1153,13 @@ export async function converse(input) {
     'continue',
     'clarify',
   ].includes(plan.intent);
-  if (['group_menu', 'edit_bag'].includes(plan.intent)) {
+  if (plan.intent === 'group_menu') {
     plan.actions = plan.actions.filter((a) => a.scope === 'session');
   }
   const state = updateRules(
     preferences,
     constraints,
-    bagTurn ? [] : plan.actions,
+    plan.actions,
     plan.provider === 'local',
   );
   const menuQuestion =
@@ -1232,7 +1236,7 @@ export async function converse(input) {
     reply = plan.question || 'Which items would you like to change?';
   } else if (plan.intent === 'calories') {
     picks = [];
-    reply = calorieReply(plan.calorieQuery, menu, bagItems, orders);
+    reply = calorieReply(plan.calorieQuery, menu, bagItems, orders.filter((order) => !order.recallOnly));
   } else if (menuQuestion) {
     const { effective } = contextualRules(
       state.preferences,
@@ -1255,7 +1259,7 @@ export async function converse(input) {
       eligible = candidates.filter((d) => d.price === lowest);
     }
     if (plan.openMealSlot) {
-      eligible = eligible.filter((d) => d.slots.includes(plan.openMealSlot));
+      eligible = eligible.filter((d) => info.mealDishIds.includes(d.id));
     }
     const answer = await answerMenuQuestion({
       apiKey,
@@ -1291,7 +1295,7 @@ export async function converse(input) {
   } else if (plan.intent === 'greeting') {
     // Give the diner space to answer. Two appropriate examples are enough for a hello.
     picks = picks
-      .filter((dish) => dish.slots.includes(context.slot))
+      .filter((dish) => info.mealDishIds.includes(dish.id))
       .slice(0, 2);
     const question = (
       plan.invitation || 'What sounds good for {occasion}?'
@@ -1312,7 +1316,18 @@ export async function converse(input) {
     reply = plan.intent === 'goodbye' ? 'Take care!' : 'You’re welcome!';
   } else if (plan.intent === 'update_memory') {
     picks = [];
-    reply = changes.length ? '' : 'What would you like me to remember?';
+    reply = changes.length ? '' : plan.question || 'What would you like me to remember?';
+  } else if (plan.intent === 'memory' && plan.receiptContext) {
+    picks = [];
+    const {day, slot} = plan.receiptContext;
+    const receipt = orders.find((order) => order.items?.length &&
+      (!day || order.context?.day === day) && (!slot || order.context?.slot === slot));
+    const label = [day, slot && mealConversation[slot].occasion].filter(Boolean).join(' ');
+    reply = receipt
+      ? 'Your last ' + label + ' order included ' + list(receipt.items.map((item) =>
+          (item.quantity > 1 ? item.quantity + ' × ' : '') +
+          (item.name || menu.find((dish) => dish.id === item.dishId)?.name || item.dishId))) + '.'
+      : 'I don’t see a confirmed ' + label + ' order for you yet.';
   } else if (plan.intent === 'memory') {
     picks = [];
     reply = info.insights.length
@@ -1451,7 +1466,7 @@ export async function converse(input) {
         money(featured.price) +
         '.';
   }
-  if (!bagTurn && changes.length && plan.intent !== 'memory') {
+  if (changes.length && plan.intent !== 'memory') {
     const updated = changes
       .filter((a) => a.op === 'set')
       .slice(-2)
@@ -1465,6 +1480,7 @@ export async function converse(input) {
   return {
     ...info,
     ...state,
+    insights: discoveryContext.slot === context.slot ? info.insights : recommend({...input, ...state}).insights,
     reply,
     provider: plan.provider,
     brief: conversation.brief,

@@ -825,3 +825,24 @@ if (process.env.RUN_API_INTEGRATION === '1' && process.env.CHECK_DEEPSEEK === '1
     assert.deepEqual(bagItems, revisedProposal.items.map(({dishId, quantity}) => ({dishId, quantity})));
     assert.deepEqual((await diner('orders')).orders, []);
   });
+
+if (process.env.RUN_API_INTEGRATION === '1')
+  test('an older weekday meal survives the recent history window', async (t) => {
+    const f = await fixture();
+    t.after(f.close);
+    const a = browser(f.url);
+    const email = 'weekday-recall@example.test';
+    await a('login', {email, name: 'Kai'});
+    const monday = {day: 'Monday', slot: 'dinner'};
+    const original = await a('orders', {context: monday, items: [{dishId: 'steak-flatbread', quantity: 1}], requestId: randomUUID()});
+    assert.equal(original.status, 201);
+    const collection = f.db.collection('saffron_orders');
+    const recent = {...await collection.findOne({_id: original.order.id}), context: {day: 'Friday', slot: 'lunch'}};
+    await collection.insertMany(Array.from({length: 200}, (_, i) => ({
+      ...recent, _id: randomUUID(), createdAt: new Date(recent.createdAt.getTime() + i + 1),
+    })));
+    const result = await a('recommend', {context: monday});
+    assert.equal(result.openingOffer.dishId, 'steak-flatbread');
+    assert.ok(result.memorySummary.includes('Your last Monday dinner order included Steak Flatbread.'));
+    assert.ok(result.memorySummary.every((note) => !note.includes('201 previous orders')));
+  });

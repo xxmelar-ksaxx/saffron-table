@@ -798,6 +798,7 @@ async function sendChat(text, delivery = 'new') {
       store.recError = '';
       store.recStatus = 'ready';
       renderPicks();
+      if (activeDialog?.type === 'memory') renderOverlay();
       if (previous < 0 && conversation?.isConnected && !document.hidden)
         arrivingReply = reply;
     }
@@ -1199,6 +1200,7 @@ document.addEventListener('click', (event) => {
       showOverlay('profile');
       break;
     case 'memory':
+      requestRecs();
       showOverlay('memory');
       break;
     case 'add-dialog':
