@@ -791,13 +791,14 @@ async function sendChat(text, delivery = 'new') {
 async function newChat() {
   if (store.chatSending) return;
   const version = loadingRevision;
+  const previousDraft = store.draft;
   store.chatSending = true;
   renderChat();
   try {
     await api('chat/new', {});
     if (version !== loadingRevision) return;
     store.messages = [];
-    store.draft = '';
+    if (store.draft === previousDraft) store.draft = '';
     store.chatError = '';
     lastChat = null;
     savePendingChat(null);
