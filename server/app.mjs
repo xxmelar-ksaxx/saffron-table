@@ -46,6 +46,19 @@ function memoryInput(user, orders, context) {
         : {},
   };
 }
+function openingOffer(result) {
+  const dish = dishMap.get(result.repeatDishId);
+  if (!dish) return null;
+  return {
+    dishId: dish.id,
+    text:
+      'You had ' +
+      dish.name +
+      ' for your last ' +
+      result.previousMeal.occasion +
+      '. Would you like it again, or try something different?',
+  };
+}
 function resultView(result) {
   return {
     dishIds: result.dishIds,
@@ -205,7 +218,8 @@ export async function createApp({db, config}) {
       users.findOne({_id: req.diner.email}),
       recentOrders(req.diner.email),
     ]);
-    res.json(resultView(recommend(memoryInput(user, history, context))));
+    const result = recommend(memoryInput(user, history, context));
+    res.json({...resultView(result), openingOffer: openingOffer(result)});
   });
   app.get('/api/chat', async (req, res) => {
     const user = await users.findOne(
@@ -246,8 +260,15 @@ export async function createApp({db, config}) {
     // A diner can refer to opening picks or to cards still visible from an
     // earlier time selection. Preserve their display order without replaying
     // the old meal's conversation or temporary restrictions.
-    const cardIds =
-      request.displayed ?? (!messages.length ? recommend(input).dishIds : []);
+    const opening = !messages.length ? recommend(input) : null;
+    const cardIds = request.displayed ?? opening?.dishIds ?? [];
+    const offer =
+      opening &&
+      request.openingDishId &&
+      request.openingDishId === opening.repeatDishId &&
+      cardIds[0] === request.openingDishId
+        ? openingOffer(opening)
+        : null;
     const priorCards =
       lastMessages.findLast((m) => m.role === 'assistant' && m.dishIds?.length)
         ?.dishIds || [];
@@ -258,10 +279,12 @@ export async function createApp({db, config}) {
     ) {
       lastMessages.push({
         role: 'assistant',
-        text: 'The most recent dish cards displayed in this chat are listed in their on-screen order.',
+        text:
+          offer?.text ??
+          'The most recent dish cards displayed in this chat are listed in their on-screen order.',
         dishIds: cardIds,
-        displayOnly: true,
-        offerDishId: null,
+        displayOnly: !offer,
+        offerDishId: offer?.dishId ?? null,
       });
     }
     const result = await converse({

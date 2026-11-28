@@ -362,15 +362,21 @@ function starterPicks() {
   return `<h3>Picked for you</h3>${cards}`;
 }
 
-function welcomeMessage() {
-  const name = escape(store.user.name.trim().split(/\s+/)[0]);
-  const [greeting, meal] = occasions[store.ctx.slot] || ['Hello', 'a meal'];
+function welcomeQuestion() {
+  const offer = store.recStatus === 'ready' && store.recs?.openingOffer;
+  if (offer) return `<p data-opening-dish="${escape(offer.dishId)}">${escape(offer.text)}</p>`;
+  const [, meal] = occasions[store.ctx.slot] || ['Hello', 'a meal'];
   const question = meal.startsWith('a')
     ? `What sounds good for ${meal} this ${escape(store.ctx.day)}?`
     : `What sounds good for ${escape(store.ctx.day)} ${meal}?`;
+  return `<p>${question}</p>`;
+}
+function welcomeMessage() {
+  const name = escape(store.user.name.trim().split(/\s+/)[0]);
+  const [greeting] = occasions[store.ctx.slot] || ['Hello'];
   return `<section class="hello" aria-label="Welcome from Saffron">
     <div class="assistant-signature"><span class="signature-icon">${icon('bloom', 18)}</span>Saffron</div>
-    <h2>${greeting}, <em>${name}.</em></h2><p>${question}</p>
+    <h2>${greeting}, <em>${name}.</em></h2>${welcomeQuestion()}
     <div class="starter-picks">${starterPicks()}</div>
     <div class="suggested" aria-label="Suggested messages">${prompts.map((p) => `<button type="button" data-prompt="${escape(p)}">${escape(p)}</button>`).join('')}</div>
     </section>`;
@@ -543,7 +549,10 @@ function renderChat(follow = false, arrivingReply = null) {
 }
 function renderPicks() {
   const picks = el('.starter-picks');
-  if (picks) picks.innerHTML = starterPicks();
+  if (picks) {
+    el('.hello > p').outerHTML = welcomeQuestion();
+    picks.innerHTML = starterPicks();
+  }
 }
 function renderBagCount() {
   const b = el('.bag-button');
@@ -626,6 +635,7 @@ function createChatRequest(text) {
       text,
       context: { ...store.ctx },
       displayedDishIds,
+      openingDishId: el('.hello [data-opening-dish]')?.dataset.openingDish,
       bagItems: bagItems(),
       expectedEmail: store.user.email,
     },

@@ -78,6 +78,9 @@ export function chatRequest(body, context) {
         ),
       ]
     : null;
+  const openingDishId = dishMap.has(body.openingDishId)
+    ? body.openingDishId
+    : null;
   const handlesBag = body.requestId != null && Array.isArray(body.bagItems);
   const fingerprint = createHash('sha256')
     .update(
@@ -87,10 +90,19 @@ export function chatRequest(body, context) {
         bagItems,
         displayed,
         handlesBag,
+        ...(openingDishId && {openingDishId}),
       }),
     )
     .digest('hex');
-  return {text, requestId, bagItems, displayed, handlesBag, fingerprint};
+  return {
+    text,
+    requestId,
+    bagItems,
+    displayed,
+    openingDishId,
+    handlesBag,
+    fingerprint,
+  };
 }
 
 export function replyView(message) {

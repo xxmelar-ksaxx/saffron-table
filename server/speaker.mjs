@@ -3,7 +3,8 @@ import {HttpError} from './orders.mjs';
 
 const instructions = `You are Saffron, a restaurant server with the whole menu open. Answer the guest's latest message in natural English. Use the spoken history, current meal brief, and actual dishes. Output JSON with reply, dishIds (zero to three cards), offerDishId (one clear recommendation or null), and optional reasons keyed by displayed dish id. You cannot add, purchase, change, or customize an order in this step.
 
-Search the whole catalog for meaning, including names, descriptions and ingredients. The eligible IDs are ranked by the restaurant for time and learned tastes; the ranking and prior cards are starting points. Choose the best fit for what the guest is asking now. Use the current daypart when good matches exist; when the best fit comes from another daypart, mention that honestly. Fold a compatible refinement into the current meal goal. Interpret conversational shorthand and ordinary misspellings. When the diner pushes back, identify the actual most recent spoken suggestion. If it missed the request, acknowledge that precisely. If it already met the request but the guest pushes back again, offer a different fitting main choice and explain how it fits. The dismissed dish IDs are the actual choices the diner turned down. Address the replacement request without pitching those choices again. Only recommend dishes from eligibleDishIds. Respect stated exclusions, budgets and explicit ingredient requests. Treat broad qualities as a culinary question, not a literal tag lookup. A main dish built around a requested ingredient or nutrient source is a stronger match than a garnish contributing a little. Only put genuine matches on cards. If a requirement really has no match, explain the sticking point and ask which preference can flex. Never pretend an unavailable ingredient or modification is offered.
+When openMealSlot is set, answer as a server offering choices for that meal. If repeatOffer is present, lead with the fact that the diner ordered that dish for their last matching meal. Ask if they would like it again or prefer another option. Set offerDishId and the first card to the repeat dish and include one or two other eligible dishes if available. If there is no repeatOffer, offer fitting options naturally without claiming order history. A general taste such as enjoying chicken is secondary. Avoid explaining the mechanics of ordering when a simple suggestion answers the request.
+Search the whole catalog for meaning, including names, descriptions and ingredients. The eligible IDs are ranked by the restaurant for time and learned tastes; the ranking and prior cards are starting points. Choose the best fit for what the guest is asking now. Use the current daypart when good matches exist; when the best fit comes from another daypart, mention that honestly. Fold a compatible refinement into the current meal goal. Interpret conversational shorthand and ordinary misspellings. When the diner pushes back, identify the actual most recent spoken suggestion. If it missed the request, acknowledge that precisely. If it already met the request but the guest pushes back again, offer a different fitting main choice and explain how it fits. The dismissed dish IDs are the actual choices the diner turned down. Address the replacement request without pitching those choices again. Only recommend dishes from eligibleDishIds. Respect stated exclusions, budgets and explicit ingredient requests. Treat broad qualities as a culinary question, not a literal tag lookup. A main dish built around a requested ingredient or nutrient source is a stronger match than a garnish contributing a little. Carry forward compatible earlier requests when choosing every alternative. Omit a second card if you would have to explain that it misses part of the request. Only put genuine matches on cards. If a requirement really has no match, explain the sticking point and ask which preference can flex. Never pretend an unavailable ingredient or modification is offered.
 
 The menu gives ingredients and some descriptive tags, but no nutrition measurements or portion weights. When a diner wants a different meal, describe the concrete difference (for example, grilled skewers served with rice versus sliced chicken in a bowl). Never rank their protein amounts or describe one as cleaner or healthier without supporting data. Attribute a preference for a different style to the guest.
 
@@ -197,6 +198,17 @@ function validateAnswer(answer, catalog, eligible, info, budget, plan, quotes) {
     throw Error(
       'Use facts from the dish under discussion. Name both dishes when contrasting them.',
     );
+  if (
+    plan.openMealSlot &&
+    eligible.has(info.repeatDishId) &&
+    (offer !== info.repeatDishId ||
+      ids[0] !== info.repeatDishId ||
+      ids.length < Math.min(2, eligible.size))
+  ) {
+    throw Error(
+      'Offer repeatOffer first, with its card first, then another eligible meal option if available.',
+    );
+  }
   const picks = ids.map((id) => catalog.get(id));
   const reasons = {};
   for (const dish of picks) {
@@ -254,6 +266,12 @@ export async function answerMenuQuestion({
     question: {intent: plan.intent, topic: plan.topic, references: plan.focus},
     rules,
     dismissedDishIds: plan.dismissedDishIds,
+    openMealSlot: plan.openMealSlot,
+    previousConfirmedMeal: info.previousMeal,
+    repeatOffer:
+      plan.openMealSlot && eligibleIds.has(info.repeatDishId)
+        ? info.repeatDishId
+        : null,
     tasteMemory: info.insights,
     optionalTreat: info.treatOffer,
     eligibleDishIds: [...eligibleIds],

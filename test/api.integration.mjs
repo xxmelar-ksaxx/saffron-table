@@ -667,3 +667,71 @@ if (
       },
     );
   });
+
+if (
+  process.env.RUN_API_INTEGRATION === '1' &&
+  process.env.CHECK_DEEPSEEK === '1'
+)
+  test('a returning diner is offered their confirmed breakfast before other breakfast choices', async (t) => {
+    const f = await fixture({deepseek: true});
+    t.after(f.close);
+    const diner = browser(f.url);
+    const email = 'breakfast-memory@example.test';
+    await diner('login', {name: 'Sam', email});
+    const context = {day: 'Sunday', slot: 'breakfast'};
+    const send = (text, extra = {}) =>
+      diner('chat', {
+        text,
+        context,
+        requestId: randomUUID(),
+        expectedEmail: email,
+        bagItems: [],
+        ...extra,
+      });
+    await send('Please remember that I like chicken.');
+    const order = await diner('orders', {
+      context,
+      items: [{dishId: 'date-pancakes', quantity: 1}],
+      requestId: randomUUID(),
+    });
+    assert.equal(order.status, 201);
+    await diner('chat/new', {});
+    const picks = await diner('recommend', {context});
+    assert.equal(picks.dishIds[0], 'date-pancakes');
+    assert.equal(picks.openingOffer.dishId, 'date-pancakes');
+    const opening = {
+      displayedDishIds: picks.dishIds,
+      openingDishId: picks.openingOffer.dishId,
+    };
+    const repeat = await send('order me a precfast', opening);
+    assert.equal(repeat.status, 200, repeat.error);
+    assert.equal(repeat.provider, 'deepseek');
+    assert.equal(repeat.offerDishId, 'date-pancakes', repeat.reply);
+    assert.equal(repeat.dishIds[0], 'date-pancakes');
+    assert.ok(repeat.dishIds.length >= 2);
+    const {menu} = await diner('menu');
+    assert.ok(
+      repeat.dishIds.every((id) =>
+        menu.find((d) => d.id === id).slots.includes('breakfast'),
+      ),
+    );
+    assert.match(repeat.reply, /last|again|previous|before/i);
+    assert.match(repeat.reply, /Date Pancakes/i);
+    assert.equal(repeat.bagAction, null);
+    const different = await send(
+      'Something savory instead of pancakes, please.',
+    );
+    assert.equal(different.status, 200, different.error);
+    assert.ok(
+      different.dishIds.length && !different.dishIds.includes('date-pancakes'),
+      different.reply,
+    );
+    await diner('chat/new', {});
+    const accept = await send('Yes, the same again please.', opening);
+    assert.deepEqual(
+      accept.bagAction,
+      {type: 'add', dishId: 'date-pancakes', quantity: 1},
+      accept.reply,
+    );
+    assert.equal((await diner('orders')).orders.length, 1);
+  });

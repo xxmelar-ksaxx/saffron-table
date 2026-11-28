@@ -155,7 +155,35 @@ test('one observation cannot create a budget band or a weekly treat rule', () =>
     context: friday,
     orders: [makeOrder('lamb-chops', friday)],
   });
-  assert.deepEqual(insights, []);
+  assert.deepEqual(insights, [
+    'Your last dinner order included Rosemary Lamb Chops.',
+  ]);
+});
+test('an eligible last breakfast leads the opening cards despite a general chicken preference', () => {
+  const breakfast = { day: 'Sunday', slot: 'breakfast' };
+  const input = {
+    menu,
+    context: breakfast,
+    orders: [
+      makeOrder('chicken-caesar', friday),
+      makeOrder('date-pancakes', breakfast),
+    ],
+    preferences: { rules: [{ field: 'like', value: 'chicken' }] },
+  };
+  const open = recommend(input);
+  assert.equal(open.dishIds[0], 'date-pancakes');
+  assert.equal(open.dishIds.length, 3);
+  assert.ok(
+    open.dishIds.every((id) => dishMap.get(id).slots.includes('breakfast')),
+  );
+  assert.equal(open.repeatDishId, 'date-pancakes');
+  assert.equal(recommend({ ...input, orders: [] }).repeatDishId, null);
+  const restricted = recommend({
+    ...input,
+    constraints: { rules: [{ field: 'budget', value: 11 }] },
+  });
+  assert.equal(restricted.repeatDishId, null);
+  assert.ok(!restricted.dishIds.includes('date-pancakes'));
 });
 test('nut-family and milk aliases are handled from the catalog ingredients and metadata', () => {
   assert(hasAllergen(dishMap.get('chocolate-tahini-brownie'), 'dairy'));

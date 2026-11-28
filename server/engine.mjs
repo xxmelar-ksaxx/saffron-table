@@ -415,6 +415,27 @@ function rank(input, options = {}) {
     ctx,
     menu,
   );
+  // Confirmed orders arrive newest first. Use a recurring weekday pattern
+  // when established; otherwise remember the most recent meal in this slot.
+  const sameSlot = orders.filter(
+    (o) => o.context?.slot === ctx.slot && o.items?.length,
+  );
+  const sameWeekday = sameSlot.filter((o) => o.context.day === ctx.day);
+  const previous = sameWeekday.length >= 2 ? sameWeekday[0] : sameSlot[0];
+  const previousIds = (previous?.items || [])
+    .map((item) => item.dishId)
+    .filter((id) => menu.some((d) => d.id === id));
+  const previousMeal = previousIds.length
+    ? {
+        occasion: [
+          previous !== sameSlot[0] ? ctx.day : null,
+          mealConversation[ctx.slot].occasion,
+        ]
+          .filter(Boolean)
+          .join(' '),
+        dishIds: previousIds,
+      }
+    : null;
   const { evidence, range, occasional, taste } = historyProfile(
     menu,
     orders,
@@ -426,6 +447,14 @@ function rank(input, options = {}) {
         ? 'For ' + scoped(r) + ', ' + ruleText(r)
         : capitalize(ruleText(r))) + '.',
   );
+  if (previousMeal)
+    insights.push(
+      'Your last ' +
+        previousMeal.occasion +
+        ' order included ' +
+        list(previousIds.map((id) => menu.find((d) => d.id === id).name)) +
+        '.',
+    );
   if (range) insights.push(rangeText(range));
   if (taste) insights.push(taste);
   if (occasional)
@@ -562,6 +591,19 @@ function rank(input, options = {}) {
       ? a.dish.price - b.dish.price || b.score - a.score
       : b.score - a.score,
   );
+  const repeat =
+    !treat &&
+    !wanted.length &&
+    !options.focus?.length &&
+    options.topic !== 'cheapest' &&
+    candidates.find(
+      ({ dish }) =>
+        dish.slots.includes(ctx.slot) && previousIds.includes(dish.id),
+    );
+  if (repeat) {
+    candidates.splice(candidates.indexOf(repeat), 1);
+    candidates.unshift(repeat);
+  }
   const selected = candidates.slice(0, 3);
   let treatOffer = null;
   if (
@@ -617,6 +659,8 @@ function rank(input, options = {}) {
     : selected;
   const reasons = Object.fromEntries(results.map((s) => [s.dish.id, s.reason]));
   return {
+    previousMeal,
+    repeatDishId: repeat ? repeat.dish.id : null,
     dishIds: results.map((s) => s.dish.id),
     reasons,
     insights: [...new Set(insights)].slice(-12),
@@ -1053,6 +1097,7 @@ function modelContext(input) {
     eligibleDishIds: menu
       .filter((dish) => eligibleForOrder(dish, current))
       .map((dish) => dish.id),
+    previousMeal: ranked.previousMeal,
     rankedCandidates: ranked.dishIds,
     tasteMemory: ranked.insights,
   };
@@ -1122,11 +1167,14 @@ export async function converse(input) {
     plan.intent === 'alternatives' && !plan.dismissedDishIds.length
       ? shown
       : new Set(plan.dismissedDishIds);
+  const discoveryContext = plan.openMealSlot
+    ? { ...context, slot: plan.openMealSlot }
+    : context;
   const info = rank(
     {
       menu,
       orders,
-      context,
+      context: discoveryContext,
       now: input.now,
       consumedTreat: input.consumedTreat,
       ...state,
@@ -1149,7 +1197,7 @@ export async function converse(input) {
     const { effective } = contextualRules(
       state.preferences,
       state.constraints,
-      context,
+      discoveryContext,
       menu,
     );
     let eligible = picks;
@@ -1166,11 +1214,14 @@ export async function converse(input) {
       const lowest = Math.min(...candidates.map((d) => d.price));
       eligible = candidates.filter((d) => d.price === lowest);
     }
+    if (plan.openMealSlot) {
+      eligible = eligible.filter((d) => d.slots.includes(plan.openMealSlot));
+    }
     const answer = await answerMenuQuestion({
       apiKey,
       text,
       messages,
-      context,
+      context: discoveryContext,
       conversation,
       plan,
       menu,
@@ -1204,7 +1255,17 @@ export async function converse(input) {
     const question = (
       plan.invitation || 'What sounds good for {occasion}?'
     ).replace('{occasion}', occasion);
-    reply = daypart.hello + ' ' + question;
+    const repeat = picks.find((dish) => dish.id === info.repeatDishId);
+    if (repeat) {
+      offerDishId = repeat.id;
+      reply =
+        daypart.hello +
+        ' You had ' +
+        repeat.name +
+        ' for your last ' +
+        info.previousMeal.occasion +
+        '. Would you like it again or try something different?';
+    } else reply = daypart.hello + ' ' + question;
   } else if (plan.intent === 'thanks' || plan.intent === 'goodbye') {
     picks = [];
     reply = plan.intent === 'goodbye' ? 'Take care!' : 'You’re welcome!';
