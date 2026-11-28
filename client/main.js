@@ -48,6 +48,7 @@ const store = {
   orderKey: null,
   checkingOut: false,
   showSuccess: null,
+  needsName: false,
   loginBusy: false,
   loginError: '',
   initialized: false,
@@ -275,10 +276,13 @@ function featurePhoto() {
 function welcome() {
   return `<div class="entry-page"><header class="welcome-header"><div class="wrap welcome-toolbar">${brand()}<span class="restaurant-caption">Mediterranean kitchen</span></div></header>
   <main class="welcome-main wrap"><div class="welcome-copy"><h1>Welcome to<br/> your <em>table.</em></h1>
-  <p class="welcome-description">Discover Mediterranean dishes that fit your taste, your time, and your appetite.</p>
+  <p class="welcome-description">${store.needsName ? 'It’s your first visit. What should we call you?' : 'Discover Mediterranean dishes that fit your taste, your time, and your appetite.'}</p>
   <form id="login-form" class="login-form">
-  <label for="guest-name">Your name</label><div class="field"><input id="guest-name" name="name" type="text" autocomplete="given-name" maxlength="80" required placeholder="First name" value="${escape(loginFields.name)}" /></div>
-  <label for="guest-email">Email address</label><div class="field"><input id="guest-email" name="email" type="email" autocomplete="email" maxlength="254" required placeholder="you@example.com" value="${escape(loginFields.email)}" /></div>
+  ${store.needsName ? `
+    <div class="login-step" role="img" aria-label="Step 2 of 2"><i></i><i></i></div>
+    <div class="login-address"><span>${escape(loginFields.email)}</span><button type="button" class="text-button" data-action="change-email" ${store.loginBusy ? 'disabled' : ''}>Change email</button></div>
+    <label for="guest-name">Your name</label><div class="field"><input id="guest-name" name="name" type="text" autocomplete="given-name" maxlength="80" required placeholder="First name" value="${escape(loginFields.name)}" ${store.loginBusy ? 'disabled' : ''} /></div>` : `
+    <label for="guest-email">Email address</label><div class="field"><input id="guest-email" name="email" type="email" autocomplete="email" maxlength="254" required placeholder="you@example.com" value="${escape(loginFields.email)}" ${store.loginBusy ? 'disabled' : ''} /></div>`}
   ${store.loginError ? errorBlock(store.loginError) : ''}<button class="primary wide" type="submit" ${store.loginBusy ? 'disabled' : ''}>${store.loginBusy ? 'Opening your table…' : 'Take a seat'}</button></form>
   <p class="welcome-foot">We use your email to remember your visits. No password or emails.</p>
   </div><div id="welcome-photo" class="welcome-image">${featurePhoto()}</div></main></div>`;
@@ -1206,6 +1210,13 @@ document.addEventListener('click', (event) => {
     case 'reload':
       boot();
       break;
+    case 'change-email':
+      store.needsName = false;
+      store.loginError = '';
+      loginFields.name = '';
+      render();
+      el('#guest-email').focus();
+      break;
     case 'logout':
       b.disabled = true;
       api('logout', {})
@@ -1227,21 +1238,21 @@ document.addEventListener('submit', async (e) => {
   e.preventDefault();
   if (store.loginBusy) return;
   const data = new FormData(e.target);
-  const name = String(data.get('name') || '').trim(),
-    email = String(data.get('email') || '')
-      .trim()
-      .toLowerCase();
+  const email = store.needsName
+    ? loginFields.email
+    : String(data.get('email') || '').trim().toLowerCase();
+  const name = String(data.get('name') || '').trim();
   loginFields = { name, email };
-  if (!name || !email) {
-    store.loginError = 'Please enter your name and email.';
-    render();
-    return;
-  }
   store.loginError = '';
   store.loginBusy = true;
   render();
   try {
-    const result = await api('login', { name, email });
+    const result = await api('login', store.needsName ? { email, name } : { email });
+    if (result.needsName) {
+      store.needsName = true;
+      return;
+    }
+    store.needsName = false;
     loginFields = { name: '', email: '' };
     attachUser(result.user);
     window.scrollTo({ top: 0, behavior: 'instant' });
@@ -1249,7 +1260,10 @@ document.addEventListener('submit', async (e) => {
     store.loginError = error.message;
   } finally {
     store.loginBusy = false;
-    if (!store.user) render();
+    if (!store.user) {
+      render();
+      el(store.needsName ? '#guest-name' : '#guest-email')?.focus();
+    }
   }
 });
 document.addEventListener('input', (e) => {

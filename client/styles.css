@@ -331,6 +331,30 @@ img {
   display: grid;
   max-width: 390px;
 }
+.login-step, .login-address {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  margin-bottom: 0.8rem;
+}
+.login-step i {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--muted);
+  opacity: 0.35;
+}
+.login-step i:last-child {
+  background: var(--forest);
+  opacity: 1;
+}
+.login-address {
+  flex-wrap: wrap;
+  column-gap: 0.8rem;
+  overflow-wrap: anywhere;
+  color: var(--muted);
+  font-size: 0.9rem;
+}
 .login-form label {
   font-size: 0.89rem;
   font-weight: 650;

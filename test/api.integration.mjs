@@ -99,6 +99,10 @@ if (process.env.RUN_API_INTEGRATION === '1')
       other = {day: 'Tuesday', slot: 'lunch'};
     assert.equal((await a('orders')).status, 401);
     const email = 'diner-one@example.test';
+    assert.deepEqual(await a('login', {email}), {status: 200, needsName: true});
+    assert.equal((await a('me')).user, null);
+    assert.equal(await f.db.collection('saffron_diners').countDocuments({_id: email}), 0);
+    assert.equal((await a('login', {email, name: '   '})).status, 400);
     assert.equal(
       (await a('login', {name: 'Ava', email: email.toUpperCase()})).user.email,
       email,
@@ -184,7 +188,9 @@ if (process.env.RUN_API_INTEGRATION === '1')
     await b('login', {name: 'Ben', email: 'diner-two@example.test'});
     assert.deepEqual((await b('orders')).orders, []);
     assert.deepEqual((await b('recommend', {context})).memorySummary, []);
-    await a('login', {name: 'Ava', email});
+    assert.equal((await a('login', {email: email.toUpperCase()})).user.name, 'Ava');
+    assert.equal((await a('login', {email, name: 'Ali'})).user.name, 'Ava');
+    assert.equal((await a('me')).user.name, 'Ava');
     assert.equal((await a('orders')).orders.length, 5);
     await admin('login', {name: 'Admin', email: 'admin@email.com'});
     const totals = await admin('admin');

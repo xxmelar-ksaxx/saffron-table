@@ -75,9 +75,19 @@ async function snapshot(page, name) {
 }
 
 async function signIn(page, name, email) {
-  await page.getByLabel('Your name').fill(name);
+  const seat = page.getByRole('button', {name: 'Take a seat'});
+  await expect(page.getByLabel('Your name')).toHaveCount(0);
   await page.getByLabel('Email address').fill(email);
-  await page.getByRole('button', {name: 'Take a seat'}).click();
+  await seat.click();
+  if (name) {
+    await expect(page.getByLabel('Your name')).toBeFocused();
+    await expect(page.locator('.login-address')).toContainText(email);
+    await page.getByRole('button', {name: 'Change email'}).click();
+    await expect(page.getByLabel('Email address')).toHaveValue(email);
+    await seat.click();
+    await page.getByLabel('Your name').fill(name);
+    await seat.click();
+  }
   await expect(
     page.locator('.chat-log .hello, .chat-log .message').first(),
   ).toBeVisible();
@@ -476,7 +486,7 @@ try {
     });
     const phone = await visit(mobile);
     await snapshot(phone, `mobile-${width}-welcome`);
-    await signIn(phone, 'River', 'river@example.test');
+    await signIn(phone, null, 'river@example.test');
     await expect(
       phone.locator('#chat-log .message.theirs').last(),
     ).toBeVisible();

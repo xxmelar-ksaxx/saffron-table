@@ -161,26 +161,29 @@ export async function createApp({db, config}) {
       typeof req.body?.email === 'string'
         ? req.body.email.trim().toLowerCase()
         : '';
-    if (
-      !name ||
-      name.length > 80 ||
-      email.length > 254 ||
-      !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)
-    )
-      throw new HttpError(400, 'Enter your name and a valid email.');
-    const user = await users.findOneAndUpdate(
-      {_id: email},
-      {
-        $set: {name},
-        $setOnInsert: {
-          preferences: {},
-          revision: 0,
-          createdAt: new Date(),
-          chat: {messages: []},
+    if (email.length > 254 || !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email))
+      throw new HttpError(400, 'Enter a valid email address.');
+    let user;
+    if (req.body.name === undefined) {
+      user = await users.findOne({_id: email}, {projection: {name: 1}});
+      if (!user) return res.json({needsName: true});
+    } else {
+      if (!name || name.length > 80)
+        throw new HttpError(400, 'Enter a name of up to 80 characters.');
+      user = await users.findOneAndUpdate(
+        {_id: email},
+        {
+          $setOnInsert: {
+            name,
+            preferences: {},
+            revision: 0,
+            createdAt: new Date(),
+            chat: {messages: []},
+          },
         },
-      },
-      {upsert: true, returnDocument: 'after'},
-    );
+        {upsert: true, returnDocument: 'after', projection: {name: 1}},
+      );
+    }
     const prior = await identity(req);
     if (prior) await sessions.deleteOne({_id: prior.sessionId});
     const token = randomBytes(32).toString('hex');
@@ -196,7 +199,7 @@ export async function createApp({db, config}) {
   app.use('/api', async (req, _res, next) => {
     const auth = await identity(req);
     if (!auth)
-      throw new HttpError(401, 'Enter your name and email to open your table.');
+      throw new HttpError(401, 'Enter your email to open your table.');
     if (
       req.body?.expectedEmail !== undefined &&
       req.body.expectedEmail !== auth.email
