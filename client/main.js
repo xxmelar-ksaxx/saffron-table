@@ -1004,8 +1004,7 @@ function memoryDialog() {
       : notes.length
         ? `<ul class="memory-list">${notes.map((note) => `<li>${icon('leaf', 17)}<span>${escape(note)}</span></li>`).join('')}</ul>`
         : `<div class="memory-empty">${icon('memory', 24)}<p>${store.recStatus === 'loading' ? 'Looking up your tastes…' : 'Your preferences and confirmed orders will help personalize future visits.'}</p></div>`
-  }
-  <button class="primary wide" data-action="edit-memory">${icon('chat', 18)} Tell Saffron a preference</button></div>`;
+  }</div>`;
 }
 function renderOverlay() {
   if (!activeDialog) return;
@@ -1154,10 +1153,6 @@ document.addEventListener('click', (event) => {
       break;
     case 'memory':
       showOverlay('memory');
-      break;
-    case 'edit-memory':
-      tab('table');
-      requestAnimationFrame(() => el('#chat-input')?.focus());
       break;
     case 'add-dialog':
       changeCart(data.id, 1);
