@@ -334,8 +334,43 @@ async function swipe(page, cdp, direction) {
   });
 }
 
+// Delay a chat edit while another tab changes the actual bag.
+async function checkStaleBagEdit(browser) {
+  const context = await browser.newContext();
+  const chat = await context.newPage();
+  await chat.request.post(app.url + '/api/login', {data: {email: 'bag-edit@example.test', name: 'Sam'}});
+  await chat.goto(app.url);
+  await chat.locator('.starter-picks [data-add]').first().click();
+  const menuTab = await context.newPage();
+  await menuTab.goto(app.url);
+  await menuTab.locator('.desktop-nav [data-tab="menu"]').click();
+  const received = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  try {
+    await chat.route('**/api/chat', async (route) => {
+      const {requestId} = route.request().postDataJSON();
+      received.resolve();
+      await release.promise;
+      await route.fulfill({json: {requestId, reply: 'Your bag is empty.', dishIds: [],
+        bagAction: {type: 'edit', items: []}}});
+    }, {times: 1});
+    await chat.getByLabel('Message your table assistant').fill('Clear my bag.');
+    await chat.getByRole('button', {name: 'Send message'}).click();
+    await received.promise;
+    await menuTab.locator('button[data-add="fattoush"]').click();
+    await expect(menuTab.locator('.bag-button b')).toHaveText('2');
+    release.resolve();
+    await expect(chat.locator('.message.theirs .message-text').last()).toContainText('Your bag changed');
+    await expect(chat.locator('.bag-button b')).toHaveText('2');
+  } finally {
+    release.resolve();
+    await context.close();
+  }
+}
+
 try {
   browser = await chromium.launch({channel: 'chrome'});
+  await checkStaleBagEdit(browser);
   const desktop = await browser.newContext({
     viewport: {width: 1440, height: 960},
   });

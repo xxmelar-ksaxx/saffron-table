@@ -318,6 +318,10 @@ export async function createApp({db, config}) {
         dish.name + ' it is. Tap the + on its card to add it to your bag.';
       assistant.dishIds = [dish.id];
     }
+    if (!request.handlesEdit && result.bagAction?.type === 'edit') {
+      assistant.bagAction = null;
+      assistant.text = 'Refresh the page and send that bag change again.';
+    }
     const updated = [
       ...messages,
       {role: 'user', text, context, orderAnchor, requestId},
@@ -333,6 +337,7 @@ export async function createApp({db, config}) {
           chat: {
             messages: updated,
             constraints: result.constraints,
+            groupProposal: result.groupProposal,
             brief: result.brief ?? conversation.brief,
             earlierBriefs: conversation.earlierBriefs,
             contextKey,

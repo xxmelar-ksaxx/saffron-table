@@ -7,6 +7,7 @@ import {
   refersToOffer,
   validAction,
 } from './interpret.mjs';
+import { checkGroup, describeGroup, editBag } from './bag-edits.mjs';
 import { calorieReply } from './calories.mjs';
 import { answerMenuQuestion } from './speaker.mjs';
 
@@ -1119,6 +1120,10 @@ export async function converse(input) {
     apiKey,
     bagItems = [],
   } = input;
+  function eligibleWith(state) {
+    const rules = contextualRules(state.preferences, state.constraints, context, menu).effective;
+    return (dish) => eligibleForOrder(dish, rules);
+  }
   const plan = await parseConversation({
     apiKey,
     text,
@@ -1128,6 +1133,12 @@ export async function converse(input) {
     preferences,
     constraints,
     bagItems,
+    checkProposal: (candidate) => {
+      if (candidate.actions.some((a) => a.scope === 'saved'))
+        return 'A shared meal uses session rules. Apply the guests’ restrictions only for this order.';
+      const state = updateRules(preferences, constraints, candidate.actions, false);
+      return checkGroup(candidate.proposal, menu, eligibleWith(state));
+    },
     ordering: apiKey ? modelContext(input) : undefined,
     conversation: input.conversation,
   });
@@ -1138,6 +1149,9 @@ export async function converse(input) {
     'continue',
     'clarify',
   ].includes(plan.intent);
+  if (['group_menu', 'edit_bag'].includes(plan.intent)) {
+    plan.actions = plan.actions.filter((a) => a.scope === 'session');
+  }
   const state = updateRules(
     preferences,
     constraints,
@@ -1198,7 +1212,25 @@ export async function converse(input) {
     bagAction = null,
     awaitingSelection = false;
   let reasons = info.reasons;
-  if (plan.intent === 'calories') {
+  let groupProposal = input.conversation?.groupProposal ?? null;
+  if (plan.intent === 'group_menu') {
+    const {partySize, categories = [], items} = plan.proposal;
+    groupProposal = {partySize, categories, items: items.map(({dishId, quantity, course}) => ({dishId, quantity, course}))};
+    picks = groupProposal.items.map((item) => menu.find((dish) => dish.id === item.dishId));
+    const limits = state.constraints.rules.filter((r) => current(r, context) && ['avoid', 'allergen'].includes(r.field));
+    reply = describeGroup(groupProposal, menu, limits.map((r) => r.value));
+  } else if (plan.intent === 'edit_bag' || plan.intent === 'accept_group') {
+    picks = [];
+    const edits = plan.intent === 'accept_group'
+      ? groupProposal?.items.map(({dishId, quantity}) => ({op: 'add', dishId, quantity}))
+      : plan.edits;
+    const result = editBag(edits, bagItems, menu, eligibleWith(state));
+    reply = result.reply;
+    bagAction = result.bagAction ?? null;
+  } else if (plan.intent === 'bag_question') {
+    picks = [];
+    reply = plan.question || 'Which items would you like to change?';
+  } else if (plan.intent === 'calories') {
     picks = [];
     reply = calorieReply(plan.calorieQuery, menu, bagItems, orders);
   } else if (menuQuestion) {
@@ -1436,6 +1468,7 @@ export async function converse(input) {
     reply,
     provider: plan.provider,
     brief: conversation.brief,
+    groupProposal: bagAction || ['decline', 'finish', 'goodbye', 'alternatives', 'recommend'].includes(plan.intent) ? null : groupProposal,
     offerDishId,
     bagAction,
     awaitingSelection,

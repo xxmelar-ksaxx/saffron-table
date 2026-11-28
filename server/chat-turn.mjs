@@ -27,6 +27,7 @@ export function conversationWindow(chat, context, orderAnchor) {
   return {
     messages: messages.slice(boundary + 1),
     conversation: {
+      ...(sameMeal && chat?.groupProposal ? {groupProposal: chat.groupProposal} : {}),
       brief: sameMeal ? (chat?.brief ?? null) : null,
       earlierBriefs,
       earlierTurns: messages
@@ -74,7 +75,7 @@ export function chatRequest(body, context) {
   const displayed = Array.isArray(body.displayedDishIds)
     ? [
         ...new Set(
-          body.displayedDishIds.slice(0, 3).filter((id) => dishMap.has(id)),
+          body.displayedDishIds.slice(0, dishMap.size).filter((id) => dishMap.has(id)),
         ),
       ]
     : null;
@@ -90,6 +91,7 @@ export function chatRequest(body, context) {
         bagItems,
         displayed,
         handlesBag,
+        ...(body.bagEditVersion === 1 ? {bagEditVersion: 1} : {}),
         ...(openingDishId && {openingDishId}),
       }),
     )
@@ -101,6 +103,7 @@ export function chatRequest(body, context) {
     displayed,
     openingDishId,
     handlesBag,
+    handlesEdit: handlesBag && body.bagEditVersion === 1,
     fingerprint,
   };
 }

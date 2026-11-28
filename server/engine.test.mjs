@@ -811,7 +811,7 @@ test('DeepSeek decides the meaning of a short answer and sends only the selected
   t.mock.method(globalThis, 'fetch', async (_url, request) => {
     const body = JSON.parse(request.body);
     const payload = JSON.parse(body.messages[1].content);
-    assert.deepEqual(payload.bagItems, bagItems);
+    assert.deepEqual(payload.bagItems, [{...bagItems[0], name: 'Shish Tawook', category: 'From the Grill'}]);
     assert.equal(payload.history.at(-1).text, messages.at(-1).text);
     assert.ok(payload.eligibleDishIds.includes('shish-tawook'));
     assert.ok(payload.rankedCandidates.length);

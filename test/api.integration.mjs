@@ -550,10 +550,10 @@ if (
             details.reply,
         );
         assert.notEqual(details.reply, protein.reply);
-        assert.doesNotMatch(
-          details.reply,
-          /\b\d+(?:\.\d+)?\s*(?:g(?:rams?)?|kcal|calories)\b/i,
-        );
+        assert.doesNotMatch(details.reply, /\b\d+(?:\.\d+)?\s*(?:g|grams?)\b/i);
+        // Calories are available as menu estimates; protein grams are not.
+        for (const match of details.reply.matchAll(/(\d+)\s*(?:kcal|calories)\b/gi))
+          assert.ok([protein.offered, ...details.cards].some((dish) => dish.calories === Number(match[1])), details.reply);
         const correction = await send('no i want a meal with protein');
         assert.ok(
           correction.cards.length && correction.cards.every(isLighterMain),
@@ -768,4 +768,60 @@ if (process.env.RUN_API_INTEGRATION === '1')
     assert.equal(confirmed.order.totalCalories, 1060);
     assert.match(await ask('How many calories in my last confirmed order?', []), /1,060 kcal/);
     assert.match(await ask('And how many calories are in my bag now?', []), /0 kcal/);
+  });
+
+if (process.env.RUN_API_INTEGRATION === '1' && process.env.CHECK_DEEPSEEK === '1')
+  test('group proposals, guest restrictions, and conversational bag edits', async (t) => {
+    const f = await fixture({deepseek: true});
+    t.after(f.close);
+    const diner = browser(f.url);
+    const email = 'group@example.test';
+    await diner('login', {email, name: 'Taylor'});
+    const context = {day: 'Friday', slot: 'dinner'};
+    let bagItems = [{dishId: 'hummus', quantity: 2}];
+    async function send(text) {
+      const body = {text, bagItems, bagEditVersion: 1, requestId: randomUUID(), context};
+      const response = await diner('chat', body);
+      assert.equal(response.status, 200, response.error);
+      assert.equal(response.provider, 'deepseek');
+      if (response.bagAction?.type === 'edit') {
+        assert.deepEqual((await diner('chat', body)).bagAction, response.bagAction);
+        bagItems = response.bagAction.items;
+      }
+      return response;
+    }
+    const cleared = await send('ok clear my back');
+    assert.equal(cleared.bagAction?.type, 'edit', cleared.reply);
+    assert.deepEqual(bagItems, []);
+    const add = await send('Add two Date Pancakes and three Garden Fattoush to my bag.');
+    assert.equal(add.bagAction?.type, 'edit', add.reply);
+    const qty = (id) => bagItems.find((line) => line.dishId === id)?.quantity ?? 0;
+    assert.equal(qty('date-pancakes'), 2);
+    assert.equal(qty('fattoush'), 3);
+    await send('Take one of the salads out.');
+    assert.equal(qty('fattoush'), 2);
+    await send('Remove the pancakes from my bag.');
+    assert.equal(qty('date-pancakes'), 0);
+    assert.equal(qty('fattoush'), 2);
+    await send('no, delete all the items form the bag');
+    assert.deepEqual(bagItems, []);
+    const group = await send('Suggest dinner for me and three friends. One friend doesn’t eat eggs. Include a salad for us to share.');
+    assert.equal(group.bagAction, null);
+    const doc = () => f.db.collection('saffron_diners').findOne({_id: email});
+    const profile = await doc();
+    const proposal = profile.chat.groupProposal;
+    assert.equal(proposal?.partySize, 4, group.reply);
+    const {menu} = await diner('menu');
+    assert.ok(proposal.items.some((line) => menu.find((d) => d.id === line.dishId).category === 'Salads'));
+    assert.ok(proposal.items.every((line) => !menu.find((d) => d.id === line.dishId).allergens.includes('egg')));
+    assert.equal(proposal.items.filter((line) => line.course === 'main').reduce((sum, line) => sum + line.quantity, 0), 4);
+    assert.ok(!profile.preferences.rules.some((r) => r.value === 'egg'));
+    const revised = await send('Before adding anything, change one of the mains to Harissa Salmon. Keep the salad and the same number of dinners.');
+    assert.equal(revised.bagAction, null);
+    const revisedProposal = (await doc()).chat.groupProposal;
+    assert.ok(revisedProposal?.items.some((line) => line.dishId === 'harissa-salmon'), revised.reply);
+    const accepted = await send('Yes, add the whole plan please.');
+    assert.equal(accepted.bagAction?.type, 'edit', accepted.reply);
+    assert.deepEqual(bagItems, revisedProposal.items.map(({dishId, quantity}) => ({dishId, quantity})));
+    assert.deepEqual((await diner('orders')).orders, []);
   });

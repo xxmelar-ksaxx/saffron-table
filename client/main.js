@@ -350,7 +350,7 @@ const occasions = {
 const prompts = ['Surprise me', 'Something under $20', 'A vegetarian option'];
 
 function chatDishGroup(ids, reasons, eager = false) {
-  const dishes = ids.slice(0, 3).map(byId).filter(Boolean);
+  const dishes = ids.map(byId).filter(Boolean);
   if (!dishes.length) return '';
   return `<div class="chat-dishes" aria-label="Suggested dishes">${dishes
     .map((d) => {
@@ -408,9 +408,11 @@ function chatMessage(m) {
     (m.context.day !== store.ctx.day || m.context.slot !== store.ctx.slot);
   const contextLabel = previous ? ' · ' + escape(contextText(m.context)) : '';
   let messageText = m.text;
-  if (!mine && m.bagAction?.type === 'add') {
+  if (!mine && ['add', 'edit'].includes(m.bagAction?.type)) {
     if (Object.hasOwn(store.bagReceipts, m.requestId)) {
       messageText = store.bagReceipts[m.requestId] || m.text;
+    } else if (m.bagAction.type === 'edit') {
+      messageText = 'You requested a bag change on an earlier visit.';
     } else {
       const dish = byId(m.bagAction.dishId);
       messageText = dish
@@ -657,13 +659,14 @@ function createChatRequest(text) {
       displayedDishIds,
       openingDishId: el('.hello [data-opening-dish]')?.dataset.openingDish,
       bagItems: bagItems(),
+      bagEditVersion: 1,
       expectedEmail: store.user.email,
     },
   };
 }
 function applyChatAction({ body, lastCheckout }, response) {
   const action = response.bagAction;
-  if (action?.type !== 'add') return;
+  if (!['add', 'edit'].includes(action?.type)) return;
   return withCart(() => {
     if (Object.hasOwn(store.bagReceipts, body.requestId)) return;
     const dish = byId(action.dishId);
@@ -675,6 +678,20 @@ function applyChatAction({ body, lastCheckout }, response) {
     if (store.lastCheckout !== lastCheckout || store.checkingOut) {
       note =
         'Checkout changed your bag while we were chatting. Would you like to choose something for your next order?';
+    } else if (action.type === 'edit') {
+      const unchanged = body.bagItems.length === Object.keys(store.cart).length &&
+        body.bagItems.every(({ dishId, quantity }) => store.cart[dishId] === quantity);
+      const items = action.items;
+      if (!unchanged) {
+        note = 'Your bag changed while I was replying. Please send the edit again for your current bag.';
+      } else if (!Array.isArray(items) ||
+        items.some((item) => !byId(item?.dishId) || !Number.isInteger(item.quantity) || item.quantity < 1 || item.quantity > 20) ||
+        new Set(items.map((item) => item.dishId)).size !== items.length) {
+        note = 'I couldn’t apply that bag change. Please try again.';
+      } else {
+        store.cart = Object.fromEntries(items.map(({ dishId, quantity }) => [dishId, quantity]));
+        store.orderKey = null;
+      }
     } else if (
       !dish ||
       !Number.isInteger(action.quantity) ||
