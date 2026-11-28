@@ -43,9 +43,25 @@
   box-sizing: border-box;
 }
 body {
+  --footer-height: 1.5rem;
+  min-height: 100dvh;
+  display: flex;
+  flex-direction: column;
   margin: 0;
   font-size: 1rem;
   line-height: 1.5;
+}
+#app {
+  flex: 1 0 auto;
+}
+.site-footer {
+  min-height: var(--footer-height);
+  display: grid;
+  place-items: center;
+  padding-inline: 1rem;
+  text-align: center;
+  font-size: 0.72rem;
+  color: var(--muted);
 }
 button,
 input,
@@ -397,7 +413,7 @@ textarea::placeholder {
   position: relative;
   overflow: hidden;
   aspect-ratio: 0.99;
-  --available-height: calc(100svh - var(--welcome-toolbar-height) - 1px - 2 * var(--welcome-padding));
+  --available-height: calc(100svh - var(--footer-height) - var(--welcome-toolbar-height) - 1px - 2 * var(--welcome-padding));
   width: 100%;
   min-height: min(var(--photo-min-height, 470px), var(--available-height));
   max-height: min(720px, var(--available-height));
@@ -1432,6 +1448,9 @@ textarea::placeholder {
     background: #fffefaf7;
     border-top: 1px solid var(--line);
     backdrop-filter: blur(10px);
+  }
+  #app:not(.table-view):has(.mobile-nav) + .site-footer {
+    margin-bottom: calc(4rem + env(safe-area-inset-bottom, 0px));
   }
   .mobile-nav .nav-link {
     flex-direction: column;
