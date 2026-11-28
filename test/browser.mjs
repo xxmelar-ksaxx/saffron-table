@@ -76,7 +76,13 @@ async function snapshot(page, name) {
 
 async function signIn(page, name, email) {
   const seat = page.getByRole('button', {name: 'Take a seat'});
+  await expect(seat).toBeVisible();
   await expect(page.getByLabel('Your name')).toHaveCount(0);
+  const welcomeNodes = await page.evaluateHandle(() => [
+    document.querySelector('#welcome-photo img'),
+    document.querySelector('#login-form'),
+    document.querySelector('#login-form [type="submit"]'),
+  ]);
   await page.getByLabel('Email address').fill(email);
   await seat.click();
   if (name) {
@@ -85,9 +91,13 @@ async function signIn(page, name, email) {
     await page.getByRole('button', {name: 'Change email'}).click();
     await expect(page.getByLabel('Email address')).toHaveValue(email);
     await seat.click();
+    await expect(page.getByLabel('Your name')).toBeFocused();
+    assert.ok(await welcomeNodes.evaluate((nodes) => nodes.every((node) => node.isConnected)),
+      'Switching sign-in steps must preserve the photo, form, and submit button');
     await page.getByLabel('Your name').fill(name);
     await seat.click();
   }
+  await welcomeNodes.dispose();
   await expect(
     page.locator('.chat-log .hello, .chat-log .message').first(),
   ).toBeVisible();

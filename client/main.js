@@ -48,9 +48,6 @@ const store = {
   orderKey: null,
   checkingOut: false,
   showSuccess: null,
-  needsName: false,
-  loginBusy: false,
-  loginError: '',
   initialized: false,
 };
 let activeDialog = null,
@@ -61,7 +58,6 @@ let activeDialog = null,
   recRevision = 0,
   ordersRevision = 0;
 let toastTimer, successTimer, closeTimer;
-let loginFields = { name: '', email: '' };
 const escape = (value) =>
   String(value ?? '').replace(
     /[&<>"']/g,
@@ -274,17 +270,36 @@ function featurePhoto() {
   <div class="hero-caption"><div><h2>${escape(dish.name)}</h2></div>
   <div class="gallery-actions">${iconButton('hero-prev', 'Previous featured dish', 'left')}${iconButton('hero-next', 'Next featured dish', 'right')}</div></div></div>`;
 }
+function loginField(step, email = '') {
+  const name = step === 'name';
+  return `<label for="guest-${step}">${name ? 'Your name' : 'Email address'}</label>
+    <div class="field"><input id="guest-${step}" name="${step}" type="${name ? 'text' : 'email'}"
+      autocomplete="${name ? 'given-name' : 'email'}" maxlength="${name ? 80 : 254}" required
+      placeholder="${name ? 'First name' : 'you@example.com'}" value="${escape(name ? '' : email)}" /></div>`;
+}
+
+function setLoginStep(form, step, email) {
+  form.dataset.step = step;
+  el('.login-field', form).innerHTML = loginField(step, email);
+  el('.login-address span', form).textContent = email;
+  el('.login-details', form).inert = step !== 'name';
+  el('.login-errors', form).replaceChildren();
+  el('input', form).focus({ preventScroll: true });
+}
+
 function welcome() {
   return `<div class="entry-page"><header class="welcome-header"><div class="wrap welcome-toolbar">${brand()}<span class="restaurant-caption">Mediterranean kitchen</span></div></header>
   <main class="welcome-main wrap"><div class="welcome-copy"><h1>Welcome to<br/> your <em>table.</em></h1>
-  <p class="welcome-description">${store.needsName ? 'It’s your first visit. What should we call you?' : 'Discover Mediterranean dishes that fit your taste, your time, and your appetite.'}</p>
+  <p class="welcome-description">Discover Mediterranean dishes that fit your taste, your time, and your appetite.</p>
   <form id="login-form" class="login-form">
-  ${store.needsName ? `
-    <div class="login-step" role="img" aria-label="Step 2 of 2"><i></i><i></i></div>
-    <div class="login-address"><span>${escape(loginFields.email)}</span><button type="button" class="text-button" data-action="change-email" ${store.loginBusy ? 'disabled' : ''}>Change email</button></div>
-    <label for="guest-name">Your name</label><div class="field"><input id="guest-name" name="name" type="text" autocomplete="given-name" maxlength="80" required placeholder="First name" value="${escape(loginFields.name)}" ${store.loginBusy ? 'disabled' : ''} /></div>` : `
-    <label for="guest-email">Email address</label><div class="field"><input id="guest-email" name="email" type="email" autocomplete="email" maxlength="254" required placeholder="you@example.com" value="${escape(loginFields.email)}" ${store.loginBusy ? 'disabled' : ''} /></div>`}
-  ${store.loginError ? errorBlock(store.loginError) : ''}<button class="primary wide" type="submit" ${store.loginBusy ? 'disabled' : ''}>${store.loginBusy ? 'Opening your table…' : 'Take a seat'}</button></form>
+    <div class="login-field">${loginField('email')}</div>
+    <div class="login-details" inert><div class="login-details-inner">
+      <div class="login-step"><span role="img" aria-label="Step 2 of 2"><i></i><i></i></span>Welcome! What should we call you?</div>
+      <div class="login-address"><span></span><button type="button" class="text-button" data-action="change-email">Change email</button></div>
+    </div></div>
+    <div class="login-errors"></div>
+    <button class="primary wide" type="submit">Take a seat</button>
+  </form>
   </div><div id="welcome-photo" class="welcome-image">${featurePhoto()}</div></main></div>`;
 }
 const tabs = [
@@ -884,7 +899,6 @@ function signOutLocal() {
   store.orderKey = null;
   store.showSuccess = null;
   store.checkingOut = false;
-  store.loginError = '';
   closeOverlay(true);
   render();
   window.scrollTo({ top: 0, behavior: 'instant' });
@@ -1213,11 +1227,7 @@ document.addEventListener('click', (event) => {
       boot();
       break;
     case 'change-email':
-      store.needsName = false;
-      store.loginError = '';
-      loginFields.name = '';
-      render();
-      el('#guest-email').focus();
+      setLoginStep(b.form, 'email', el('.login-address span', b.form).textContent);
       break;
     case 'logout':
       b.disabled = true;
@@ -1238,39 +1248,39 @@ document.addEventListener('submit', async (e) => {
   }
   if (e.target.id !== 'login-form') return;
   e.preventDefault();
-  if (store.loginBusy) return;
-  const data = new FormData(e.target);
-  const email = store.needsName
-    ? loginFields.email
-    : String(data.get('email') || '').trim().toLowerCase();
-  const name = String(data.get('name') || '').trim();
-  loginFields = { name, email };
-  store.loginError = '';
-  store.loginBusy = true;
-  render();
+  const form = e.target;
+  if (form.getAttribute('aria-busy') === 'true') return;
+  const input = el('input', form);
+  const submit = el('[type="submit"]', form);
+  const changeEmail = el('[data-action="change-email"]', form);
+  const errors = el('.login-errors', form);
+  const registering = form.dataset.step === 'name';
+  const email = registering
+    ? el('.login-address span', form).textContent
+    : input.value.trim().toLowerCase();
+  const payload = registering ? { email, name: input.value.trim() } : { email };
+  errors.replaceChildren();
+  form.setAttribute('aria-busy', 'true');
+  input.readOnly = true;
+  submit.disabled = changeEmail.disabled = true;
   try {
-    const result = await api('login', store.needsName ? { email, name } : { email });
+    const result = await api('login', payload);
     if (result.needsName) {
-      store.needsName = true;
-      return;
+      setLoginStep(form, 'name', email);
+    } else {
+      attachUser(result.user);
+      window.scrollTo({ top: 0, behavior: 'instant' });
     }
-    store.needsName = false;
-    loginFields = { name: '', email: '' };
-    attachUser(result.user);
-    window.scrollTo({ top: 0, behavior: 'instant' });
   } catch (error) {
-    store.loginError = error.message;
+    errors.innerHTML = errorBlock(error.message);
+    input.focus({ preventScroll: true });
   } finally {
-    store.loginBusy = false;
-    if (!store.user) {
-      render();
-      el(store.needsName ? '#guest-name' : '#guest-email')?.focus();
-    }
+    form.removeAttribute('aria-busy');
+    input.readOnly = false;
+    submit.disabled = changeEmail.disabled = false;
   }
 });
 document.addEventListener('input', (e) => {
-  if (e.target.id === 'guest-name') loginFields.name = e.target.value;
-  if (e.target.id === 'guest-email') loginFields.email = e.target.value;
   if (e.target.id === 'chat-input') {
     store.draft = e.target.value;
     el('.send').disabled =

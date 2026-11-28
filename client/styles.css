@@ -351,6 +351,38 @@ img {
   display: grid;
   max-width: 390px;
 }
+.login-field {
+  display: grid;
+}
+.login-form[data-step] .login-field > * {
+  animation: login-field-in 220ms ease-out both;
+}
+@keyframes login-field-in {
+  from { opacity: 0; transform: translateY(4px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+.login-details {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  transition: grid-template-rows 260ms ease, opacity 190ms ease;
+}
+.login-form[data-step="name"] .login-details {
+  grid-template-rows: 1fr;
+  opacity: 1;
+}
+.login-details-inner {
+  min-height: 0;
+  overflow: hidden;
+}
+.login-step {
+  color: var(--muted);
+  font-size: 0.85rem;
+}
+.login-step span {
+  display: inline-flex;
+  gap: 4px;
+}
 .login-step, .login-address {
   display: flex;
   align-items: center;
@@ -398,8 +430,24 @@ textarea::placeholder {
   opacity: 1;
 }
 .login-form .primary {
+  position: relative;
   margin-top: 0.2rem;
   height: 48px;
+}
+.login-form[aria-busy="true"] .primary {
+  opacity: 1;
+  cursor: progress;
+}
+.login-form[aria-busy="true"] .primary::after {
+  content: '';
+  position: absolute;
+  right: 1rem;
+  width: 0.85rem;
+  height: 0.85rem;
+  border: 2px solid #ffffff60;
+  border-top-color: currentColor;
+  border-radius: 50%;
+  animation: rotate 750ms linear infinite;
 }
 .login-form .notice {
   margin-bottom: 0.75rem;
