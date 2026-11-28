@@ -1,5 +1,7 @@
 # Saffron Table
 
+[Open the live restaurant demo](https://saffron.yousif0.com).
+
 Saffron Table is an English-language restaurant ordering assistant. The menu has 24 Mediterranean dishes in eight categories, with USD prices, listed ingredients and allergens, spice levels and two original photos per dish. Guests can chat, choose a day and time, explore the menu, inspect dishes, place a simulated order, and revisit their history.
 
 ## Run locally
@@ -59,5 +61,7 @@ Unit checks exercise the catalog, order validation, recommendations and preferen
 The memory evaluation compares the same ranker with two versions of each fictional diner's history. One preserves the order's weekday and time, and one pools the historical evidence. Twelve scripted repeat-order cases across four diners exercise the difference. In the included scenarios, preserving context matched 12 of 12 expected first choices versus 4 of 12 for pooled history. Mean absolute first-choice price error was $0.00 and $4.67 respectively. These are synthetic repeat-order cases. The script prints individual results so reviewers can change the histories and rerun the comparison.
 
 ## Deployment
+
+On MFS, Nginx serves the public HTTPS domain and proxies requests to the loopback-only Node.js service on port 3178. The systemd unit is `saffron-table.service`; it starts on boot. Certbot handles certificate renewal.
 
 The application runs as a single Node.js web service. Run `npm ci && npm run build` at build time and `npm start` at runtime, or build the included Dockerfile. Configure the server environment, enable HTTPS at the host, and allow outbound access to the configured MongoDB and DeepSeek endpoints. The S3 upload credentials are needed only when publishing photos. A host can probe `/api/health` for database connectivity. Keep the service running for the duration of a review.
