@@ -53,6 +53,7 @@ const store = {
   initialized: false,
 };
 let activeDialog = null,
+  dialogRevision = 0,
   photoIndex = 0,
   heroIndex = 0,
   loadingRevision = 0,
@@ -224,6 +225,14 @@ function savePendingChat(pending) {
   } catch {}
 }
 function setContext() {
+  const selected = safeGet(cartKey() + '.context', 'sessionStorage');
+  if (
+    store.days.includes(selected?.day) &&
+    store.slots.some((slot) => slot.id === selected.slot)
+  ) {
+    store.ctx = { day: selected.day, slot: selected.slot };
+    return;
+  }
   const now = new Date(),
     h = now.getHours();
   const current = store.slots.find((s) =>
@@ -509,12 +518,20 @@ function positionChat() {
         log.scrollTop
       : log.scrollHeight;
 }
-function renderChat(follow = false) {
+function renderChat(follow = false, arrivingReply = null) {
   const log = el('#chat-log');
   if (!log) return;
   const previousTop = log.scrollTop;
   const atEnd = log.scrollHeight - previousTop - log.clientHeight < 40;
-  log.innerHTML = chatContents();
+  const thinking = arrivingReply && el('.thinking', log);
+  if (thinking) {
+    // Keep the existing transcript and its focused controls in place.
+    thinking.insertAdjacentHTML('beforebegin', chatMessage(arrivingReply));
+    thinking.previousElementSibling.classList.add('reply-arriving');
+    thinking.remove();
+  } else {
+    log.innerHTML = chatContents();
+  }
   if (follow || atEnd || !store.messages.length) positionChat();
   else log.scrollTop = previousTop;
   const input = el('#chat-input');
@@ -584,7 +601,8 @@ async function fetchChat() {
       pending.body.text
     ) {
       lastChat = pending;
-      await sendChat(pending.body.text, true);
+      await sendChat(pending.body.text, 'restore');
+      return;
     }
   } catch (e) {
     if (version !== loadingRevision) return;
@@ -659,19 +677,22 @@ function applyChatAction({ body, lastCheckout }, response) {
     refreshBag();
   });
 }
-async function sendChat(text, retry = false) {
+async function sendChat(text, delivery = 'new') {
   text = String(text || '')
     .trim()
     .slice(0, 1600);
   if (!text || store.chatSending || !store.chatLoaded || !store.user) return;
   // A transport error can arrive after the server saved the reply. Resolve
   // that same request before interpreting another message or changing the bag.
-  if (lastChat && !retry) {
+  if (lastChat && delivery === 'new') {
     announce('Retry your last message first, or start a new chat.');
     return;
   }
-  const request = retry && lastChat ? lastChat : createChatRequest(text);
+  const request = lastChat || createChatRequest(text);
   const { body } = request;
+  const conversation = delivery === 'restore' ? null : el('#chat-log');
+  const dialogAtSend = dialogRevision;
+  let arrivingReply = null;
   store.chatSending = true;
   store.chatError = '';
   store.draft = '';
@@ -730,6 +751,8 @@ async function sendChat(text, retry = false) {
       store.recError = '';
       store.recStatus = 'ready';
       renderPicks();
+      if (previous < 0 && conversation?.isConnected && !document.hidden)
+        arrivingReply = reply;
     }
   } catch (e) {
     if (version === loadingRevision) {
@@ -746,7 +769,22 @@ async function sendChat(text, retry = false) {
   } finally {
     if (version === loadingRevision) {
       store.chatSending = false;
-      renderChat(true);
+      renderChat(false, arrivingReply);
+      if (
+        arrivingReply?.bagAction?.type === 'review' &&
+        dialogAtSend === dialogRevision &&
+        !modal.open &&
+        !store.checkingOut
+      ) {
+        loadCart();
+        if (count() && store.lastCheckout === request.lastCheckout) {
+          // Closing the dialog returns the diner to this turn's bag button.
+          el('.reply-arriving .reply-bag', conversation)?.focus({
+            preventScroll: true,
+          });
+          openBag();
+        }
+      }
     }
   }
 }
@@ -894,6 +932,7 @@ function closeOverlay(immediate = false) {
   closeTimer = setTimeout(shut, 155);
 }
 function showOverlay(type, extra = {}) {
+  ++dialogRevision;
   clearTimeout(closeTimer);
   clearTimeout(successTimer);
   modal.classList.remove('leaving');
@@ -1138,7 +1177,7 @@ document.addEventListener('click', (event) => {
       closeOverlay();
       break;
     case 'retry-chat':
-      if (lastChat) sendChat(lastChat.body.text, true);
+      if (lastChat) sendChat(lastChat.body.text, 'retry');
       else fetchChat();
       break;
     case 'retry-history-chat':
@@ -1220,6 +1259,9 @@ document.addEventListener('change', (e) => {
   const key = e.target.dataset.context;
   if (!['day', 'slot'].includes(key)) return;
   store.ctx = { ...store.ctx, [key]: e.target.value };
+  try {
+    sessionStorage.setItem(cartKey() + '.context', JSON.stringify(store.ctx));
+  } catch {}
   withCart(() => {
     store.orderKey = null;
     saveCart();

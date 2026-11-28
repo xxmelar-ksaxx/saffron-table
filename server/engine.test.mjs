@@ -182,6 +182,10 @@ test('model plans are validated and cannot inject unknown dishes, fake prices, o
                   intent: 'recommend',
                   topic: 'overview',
                   focus: ['free-steak-that-does-not-exist'],
+                  recommendation: {
+                    dishId: 'lemon-chicken-bowl',
+                    introduction: 'How about {dish} for {price}?',
+                  },
                   actions: [
                     { op: 'set', field: 'budget', value: -10, scope: 'saved' },
                     {
@@ -203,15 +207,21 @@ test('model plans are validated and cannot inject unknown dishes, fake prices, o
   assert.deepEqual(result.preferences.rules, []);
   assert(result.dishIds.every((id) => dishMap.has(id)));
 });
-test('upstream failure still returns a grounded recommendation honoring a stated limit', async (t) => {
+test('configured provider outages are retryable and never guessed locally', async (t) => {
   t.mock.method(globalThis, 'fetch', async () => {
     throw Error('offline');
   });
-  const res = await talk('Under $12', { apiKey: 'test' });
-  assert.equal(res.provider, 'local');
-  assert(
-    res.dishIds.length && res.dishIds.every((id) => dishMap.get(id).price < 12),
-  );
+  const input = {
+    apiKey: 'test',
+    messages: [{ role: 'assistant', text: 'Anything else?' }],
+    bagItems: [{ dishId: 'shish-tawook', quantity: 1 }],
+  };
+  for (const text of ['no', 'let us do it', 'under $12']) {
+    await assert.rejects(
+      talk(text, input),
+      (err) => err.status === 503 && /retry/i.test(err.message),
+    );
+  }
 });
 test('a typical spending target is a soft preference and can coexist with a premium occasion', async () => {
   const p = await talk('I usually spend around $15 on lunch.');
@@ -730,8 +740,13 @@ test('the provider can interpret an indirect acceptance but cannot nominate an u
               message: {
                 content: JSON.stringify({
                   intent: 'accept',
-                  selectionRef: 'offer',
-                  focus: ['lamb-chops'],
+                  selection: {
+                    source: 'offer',
+                    dishId: 'shish-tawook',
+                    quantity: 1,
+                    additional: false,
+                  },
+                  focus: [],
                   actions: [],
                 }),
               },
@@ -758,6 +773,143 @@ test('the provider can interpret an indirect acceptance but cannot nominate an u
         messages: [{ ...recommendation, offerDishId: null }],
       })
     ).bagAction,
+    null,
+  );
+});
+
+test('DeepSeek decides the meaning of a short answer and sends only the selected UI action', async (t) => {
+  const messages = [
+    {
+      role: 'assistant',
+      text: 'Would you like anything else?',
+      dishIds: [],
+      bagAction: { type: 'add', dishId: 'shish-tawook', quantity: 1 },
+    },
+  ];
+  const bagItems = [{ dishId: 'shish-tawook', quantity: 1 }];
+  const input = { apiKey: 'test', messages, bagItems };
+  let decision;
+  t.mock.method(globalThis, 'fetch', async (_url, request) => {
+    const body = JSON.parse(request.body);
+    const payload = JSON.parse(body.messages[1].content);
+    assert.deepEqual(payload.bagItems, bagItems);
+    assert.equal(payload.history.at(-1).text, messages.at(-1).text);
+    assert.ok(payload.eligibleDishIds.includes('shish-tawook'));
+    assert.ok(payload.rankedCandidates.length);
+    return Response.json({
+      choices: [
+        { message: { content: JSON.stringify({ ...decision, actions: [] }) } },
+      ],
+    });
+  });
+  // Deliberately keep both the text and the transcript fixed: regex rewrites
+  // would override these distinct model choices on exactly the same input.
+  for (const intent of ['finish', 'decline', 'continue', 'clarify']) {
+    decision = { intent };
+    const result = await talk('no', input);
+    assert.equal(result.provider, 'deepseek');
+    assert.deepEqual(
+      result.bagAction,
+      intent === 'finish' ? { type: 'review' } : null,
+    );
+    assert.deepEqual(result.dishIds, []);
+  }
+  decision = { intent: 'finish' };
+  assert.equal(
+    (await talk('that will feed the whole crew', input)).bagAction.type,
+    'review',
+  );
+});
+
+test('model selections are grounded and validated independently of conversational phrasing', async (t) => {
+  const cards = ['shish-tawook', 'lemon-chicken-bowl', 'chicken-caesar'];
+  const messages = [
+    {
+      role: 'assistant',
+      dishIds: cards,
+      text: 'How about Shish Tawook?',
+      offerDishId: cards[0],
+    },
+  ];
+  let selection;
+  t.mock.method(globalThis, 'fetch', async () =>
+    Response.json({
+      choices: [
+        {
+          message: {
+            content: JSON.stringify({
+              intent: 'accept',
+              selection,
+              actions: [],
+            }),
+          },
+        },
+      ],
+    }),
+  );
+  const choose = (
+    s,
+    opts = {},
+    text = 'The plate that caught my eye, please.',
+  ) => {
+    selection = { quantity: 1, additional: false, ...s };
+    return talk(text, { apiKey: 'test', messages, ...opts });
+  };
+  const card = { source: 'card', position: 2, dishId: cards[1] };
+  assert.deepEqual((await choose(card)).bagAction, {
+    type: 'add',
+    quantity: 1,
+    dishId: cards[1],
+  });
+  assert.equal((await choose({ ...card, dishId: cards[2] })).bagAction, null);
+  assert.equal((await choose({ ...card, quantity: -2 })).bagAction, null);
+  assert.equal((await choose({ ...card, quantity: 22 })).bagAction, null);
+  assert.equal((await choose({ ...card, quantity: 1.5 })).bagAction, null);
+  assert.equal(
+    (
+      await choose(card, {
+        constraints: { rules: [{ field: 'budget', value: 5 }] },
+      })
+    ).bagAction,
+    null,
+  );
+  assert.equal(
+    (
+      await choose({
+        source: 'menu',
+        dishId: cards[1],
+        mention: 'Lemon Chicken Bowl',
+      })
+    ).bagAction,
+    null,
+  );
+  assert.equal(
+    (
+      await choose(
+        { source: 'menu', dishId: cards[1], mention: 'Lemon Chicken Bowl' },
+        {},
+        'May I have Lemon Chicken Bowl?',
+      )
+    ).bagAction.dishId,
+    cards[1],
+  );
+  const bagItems = [{ dishId: cards[0], quantity: 1 }];
+  const offer = { source: 'offer', dishId: cards[0] };
+  assert.equal((await choose(offer, { bagItems })).bagAction, null);
+  assert.equal(
+    (await choose({ ...offer, additional: true, quantity: 2 }, { bagItems }))
+      .bagAction.quantity,
+    2,
+  );
+  assert.equal((await choose({ ...offer, dishId: cards[1] })).bagAction, null);
+  const stale = {
+    role: 'assistant',
+    text: 'What are you craving?',
+    offerDishId: null,
+    dishIds: [],
+  };
+  assert.equal(
+    (await choose(offer, { messages: [...messages, stale] })).bagAction,
     null,
   );
 });

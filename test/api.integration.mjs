@@ -7,7 +7,10 @@ import {config} from '../server/config.mjs';
 import {createApp} from '../server/app.mjs';
 
 // Run against the configured deployment in unique short-lived test collections.
-export async function fixture({deepseek = false} = {}) {
+export async function fixture({
+  deepseek = false,
+  apiKey = deepseek ? config.apiKey : null,
+} = {}) {
   const mongo = new MongoClient(config.uri, {serverSelectionTimeoutMS: 8000});
   await mongo.connect();
   const database = mongo.db(config.database),
@@ -39,7 +42,7 @@ export async function fixture({deepseek = false} = {}) {
   try {
     const app = await createApp({
       db: isolated,
-      config: {...config, apiKey: deepseek ? config.apiKey : null},
+      config: {...config, apiKey},
     });
     server = app.listen(0, '127.0.0.1');
     await once(server, 'listening');
@@ -266,9 +269,11 @@ if (process.env.RUN_API_INTEGRATION === '1')
       expectedEmail: 'other@example.test',
     });
     assert.equal(wrongAccountOrder.status, 409);
-    const review = await send("That's all, thanks.", {bagItems});
+    const review = await send('no', {bagItems});
     assert.equal(review.bagAction?.type, 'review');
     assert.deepEqual(review.dishIds, []);
+    if (process.env.CHECK_DEEPSEEK === '1')
+      assert.equal(review.provider, 'deepseek');
     assert.equal(
       (await diner('chat')).messages.at(-1).bagAction.type,
       'review',
@@ -277,4 +282,51 @@ if (process.env.RUN_API_INTEGRATION === '1')
     await diner('chat/new', {});
     assert.equal((await send('let us do it', acceptance)).status, 409);
     assert.deepEqual((await diner('chat')).messages, []);
+
+    // The same diner still has the same bag, but is now declining a new
+    // recommendation. A refusal on this turn must leave checkout closed.
+    const another = await send('What vegetarian dish would you recommend?', {
+      bagItems,
+    });
+    assert.equal(another.status, 200);
+    assert.ok(another.offerDishId);
+    const decline = await send('no', {
+      bagItems,
+      displayedDishIds: another.dishIds,
+    });
+    assert.equal(decline.status, 200);
+    if (process.env.CHECK_DEEPSEEK === '1')
+      assert.equal(decline.provider, 'deepseek');
+    assert.equal(decline.bagAction, null);
+    assert.deepEqual((await diner('orders')).orders, []);
+  });
+
+if (process.env.RUN_API_INTEGRATION === '1')
+  test('a provider outage leaves a checkout conversation untouched and retryable', async (t) => {
+    const f = await fixture({apiKey: 'integration-fixture-key'});
+    t.after(f.close);
+    const networkFetch = globalThis.fetch;
+    let providerCalls = 0;
+    t.mock.method(globalThis, 'fetch', (url, options) => {
+      if (new URL(url).hostname !== 'api.deepseek.com')
+        return networkFetch(url, options);
+      providerCalls++;
+      return Promise.resolve(new Response(null, {status: 503}));
+    });
+    const diner = browser(f.url);
+    await diner('login', {name: 'Sam', email: 'outage@example.test'});
+    const request = {
+      text: 'Ready to check out!',
+      context: {day: 'Friday', slot: 'dinner'},
+      requestId: randomUUID(),
+      bagItems: [{dishId: 'shish-tawook', quantity: 1}],
+    };
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const result = await diner('chat', request);
+      assert.equal(result.status, 503);
+      assert.equal(result.bagAction, undefined);
+    }
+    assert.ok(providerCalls >= 2);
+    assert.deepEqual((await diner('chat')).messages, []);
+    assert.deepEqual((await diner('orders')).orders, []);
   });

@@ -15,6 +15,16 @@ let browser;
 
 async function visit(context) {
   const page = await context.newPage();
+  await page.addInitScript(() => {
+    window.arrivingReplies = [];
+    document.addEventListener('animationstart', (event) => {
+      if (
+        event.animationName === 'reply-arrival' &&
+        event.target.matches('.message.theirs .message-text')
+      )
+        window.arrivingReplies.push(event.target.textContent);
+    });
+  });
   page.on('pageerror', (error) => errors.push(error.message));
   page.on('console', (message) => {
     if (message.type() === 'error') errors.push(message.text());
@@ -119,6 +129,64 @@ async function sendTurn(page, text) {
   return {answer, turn};
 }
 
+async function afterPaint(page) {
+  await page.evaluate(
+    () =>
+      new Promise((resolve) =>
+        requestAnimationFrame(() => requestAnimationFrame(resolve)),
+      ),
+  );
+}
+
+async function checkReplyMotion(page, reply, reduced = false) {
+  const count = () =>
+    page.evaluate(
+      (text) => window.arrivingReplies.filter((item) => item === text).length,
+      reply,
+    );
+  if (reduced) {
+    const text = page.locator('#chat-log .message.theirs .message-text').last();
+    await expect(text).not.toHaveCSS('animation-name', /reply-arrival/);
+    await afterPaint(page);
+    assert.equal(await count(), 0, 'Reduced motion skips the reply entrance');
+  } else {
+    await expect
+      .poll(count, {message: 'New reply starts its entrance once'})
+      .toBe(1);
+  }
+}
+
+async function verifyReviewPopup(page, words, dishName) {
+  const orderIds = async () => {
+    const result = await (
+      await page.request.get(app.url + '/api/orders')
+    ).json();
+    return result.orders.map((order) => order.id);
+  };
+  const before = await orderIds();
+  const {answer, turn} = await sendTurn(page, words);
+  assert.equal(answer.bagAction?.type, 'review');
+  await expect(turn.locator('.chat-dish')).toHaveCount(0);
+  const dialog = page.getByRole('dialog');
+  await expect(dialog).toBeVisible();
+  await expect(dialog.locator('.bag-line')).toContainText(dishName);
+  await expect(
+    dialog.getByRole('button', {name: 'Confirm demo order'}),
+  ).toBeVisible();
+  await snapshot(page, 'chat-bag-review-' + page.viewportSize().width);
+  assert.deepEqual(
+    await orderIds(),
+    before,
+    'Opening the bag does not confirm the order',
+  );
+  await dialog.getByRole('button', {name: 'Close', exact: true}).click();
+  await expect(dialog).toHaveCount(0);
+  await expect(
+    turn.getByRole('button', {name: 'View bag', exact: true}),
+  ).toBeVisible();
+  return answer;
+}
+
 async function checkReplyCards(turn, answer, menu) {
   assert.ok(answer.dishIds.length, 'Expected a menu recommendation');
   const cards = turn.locator('.chat-dish');
@@ -200,6 +268,7 @@ async function verifyAcceptedDish(page, id, name, words, send = sendTurn) {
   await expect(turn.locator('.message-text')).toContainText(name);
   await expect(turn.locator('.chat-dish')).toHaveCount(0);
   await expect(page.locator('.bag-button b')).toHaveText('1');
+  await expect(page.getByRole('dialog')).toHaveCount(0);
   const viewBag = turn.getByRole('button', {name: 'View bag', exact: true});
   await viewBag.click();
   const lines = page.locator('dialog .bag-line');
@@ -267,6 +336,7 @@ try {
   assert.match(greeting.answer.reply, /Saturday/i);
   assert.match(greeting.answer.reply, /breakfast/i);
   assert.match(greeting.answer.reply, /\?/);
+  await checkReplyMotion(page, greeting.answer.reply);
   await snapshot(page, 'desktop-greeting');
   const ambiguous = await sendTurn(page, 'Let us do it');
   assert.ok(
@@ -275,6 +345,7 @@ try {
   );
   assert.match(ambiguous.answer.reply, /which|what|choose/i);
   await expect(page.locator('.bag-button b')).toHaveText('0');
+  await checkReplyMotion(page, greeting.answer.reply);
 
   const breakfast = await sendTurn(
     page,
@@ -324,38 +395,42 @@ try {
     'let us do it',
   );
   await snapshot(page, 'desktop-chat-acceptance');
+  assert.deepEqual(
+    (await (await page.request.get(app.url + '/api/orders')).json()).orders,
+    [],
+    'An accepted chat suggestion still needs checkout',
+  );
   await page.reload();
   const restored = page.locator('#chat-log .message.theirs').last();
   await expect(restored.locator('.message-text')).toHaveText(accepted.reply);
-  await expect(page.locator('.bag-button b')).toHaveText('1');
-  await page.getByLabel('Day', {exact: true}).selectOption('Friday');
-  await page.getByLabel('Time', {exact: true}).selectOption('dinner');
-  const again = await sendTurn(page, 'Yes');
-  assert.notEqual(
-    again.answer.bagAction?.type,
-    'add',
-    'Responding to the follow-up cannot accept the old offer twice',
+  await afterPaint(page);
+  assert.deepEqual(
+    await page.evaluate(() => window.arrivingReplies),
+    [],
+    'Restored history stays still',
   );
+  await expect(page.locator('.bag-button b')).toHaveText('1');
+  const done = await verifyReviewPopup(page, 'no', chosenDish.name);
+  await page.reload();
+  await expect(restored.locator('.message-text')).toHaveText(done.reply);
+  await afterPaint(page);
+  await expect(page.getByRole('dialog')).toHaveCount(0);
+  assert.deepEqual(await page.evaluate(() => window.arrivingReplies), []);
+  const newOffer = await sendTurn(
+    page,
+    'What else would you recommend for dinner?',
+  );
+  assert.ok(newOffer.answer.dishIds.length);
+  const declined = await sendTurn(page, 'no');
+  assert.ok(
+    !declined.answer.bagAction,
+    'Declining a recommendation leaves the conversation open',
+  );
+  await expect(page.getByRole('dialog')).toHaveCount(0);
   await expect(page.locator('.bag-button b')).toHaveText('1');
   const thanks = await sendTurn(page, 'Thank you!');
   await expect(thanks.turn.locator('.chat-dish')).toHaveCount(0);
   await expect(page.locator('.bag-button b')).toHaveText('1');
-  const done = await sendTurn(page, 'Nothing else, thanks.');
-  assert.equal(done.answer.bagAction?.type, 'review');
-  await expect(done.turn.locator('.chat-dish')).toHaveCount(0);
-  await done.turn.getByRole('button', {name: 'View bag', exact: true}).click();
-  await expect(
-    page.getByRole('button', {name: 'Confirm demo order'}),
-  ).toBeVisible();
-  const pendingOrders = await (
-    await page.request.get(app.url + '/api/orders')
-  ).json();
-  assert.deepEqual(
-    pendingOrders.orders,
-    [],
-    'An accepted chat suggestion still needs checkout',
-  );
-  await page.getByRole('button', {name: 'Close', exact: true}).click();
   await openMenu(page);
   const filters = page.locator('[data-category]');
   assert.ok((await filters.count()) >= 9);
@@ -397,6 +472,7 @@ try {
       viewport: {width, height: width === 390 ? 844 : 693},
       isMobile: true,
       hasTouch: true,
+      reducedMotion: width === 320 ? 'reduce' : 'no-preference',
     });
     const phone = await visit(mobile);
     await snapshot(phone, `mobile-${width}-welcome`);
@@ -418,6 +494,7 @@ try {
     );
     await snapshot(phone, `mobile-${width}-opening`);
     const morning = await sendTurn(phone, 'hi there');
+    await checkReplyMotion(phone, morning.answer.reply, width === 320);
     assert.match(morning.answer.reply, /Saturday/i);
     assert.match(morning.answer.reply, /breakfast/i);
     const picks = await sendTurn(
@@ -442,6 +519,27 @@ try {
       meal.name,
       'Let’s do it',
       width === 390 ? sendAcrossReload : sendTurn,
+    );
+    if (width === 390) {
+      await expect(phone.getByLabel('Day', {exact: true})).toHaveValue(
+        'Saturday',
+      );
+      await expect(phone.getByLabel('Time', {exact: true})).toHaveValue(
+        'breakfast',
+      );
+    }
+    if (width === 320) {
+      const again = await sendTurn(phone, 'Yes');
+      assert.ok(
+        !again.answer.bagAction,
+        'Saying yes to anything else asks for the next choice',
+      );
+      await expect(phone.locator('.bag-button b')).toHaveText('1');
+    }
+    await verifyReviewPopup(
+      phone,
+      width === 390 ? 'no' : 'Nothing else, thanks.',
+      meal.name,
     );
     // Manual cart controls continue to work alongside conversational selection.
     await phone

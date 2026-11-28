@@ -7,6 +7,7 @@ import {
   refersToOffer,
   validAction,
 } from './interpret.mjs';
+import { chooseRecommendation } from './speaker.mjs';
 
 const money = (n) =>
   new Intl.NumberFormat('en-US', {
@@ -706,6 +707,58 @@ function requestedQuantity(text, defaultCount = 1) {
     : quantities.indexOf(counts[0]);
   return counts.length === 1 && value >= 1 && value <= 20 ? value : null;
 }
+// Validate a model-selected reference against the actual offer, screen, menu or bag.
+// Each source is a capability: a valid catalog ID alone never authorizes adding it.
+function modelDish(selection, { menu, text, lastTurn, cards, bagItems }) {
+  if (!selection || typeof selection.dishId !== 'string') return null;
+  const dish = menu.find((item) => item.id === selection.dishId);
+  if (!dish) return null;
+  switch (selection.source) {
+    case 'offer':
+      return focalOffer(lastTurn, menu) === dish.id ? dish : null;
+    case 'card':
+      return Number.isInteger(selection.position) &&
+        cards[selection.position - 1] === dish.id
+        ? dish
+        : null;
+    case 'menu': {
+      const mention = norm(selection.mention);
+      if (mention.length < 3 || !containsTerm(text, mention)) return null;
+      const matches = menu.filter(
+        (item) =>
+          containsTerm(item.name, mention) || containsTerm(item.id, mention),
+      );
+      return matches.length === 1 && matches[0].id === dish.id ? dish : null;
+    }
+    case 'bag':
+      return bagItems.some((item) => item.dishId === dish.id) ? dish : null;
+    case 'clarification': {
+      const referenced = menu.filter((item) =>
+        containsTerm(lastTurn?.text, item.name),
+      );
+      return lastTurn?.awaitingSelection &&
+        referenced.length === 1 &&
+        referenced[0].id === dish.id
+        ? dish
+        : null;
+    }
+    default:
+      return null;
+  }
+}
+function askForDish(cards, menu) {
+  const choices = cards
+    .map((id) => menu.find((d) => d.id === id)?.name)
+    .filter(Boolean);
+  return {
+    reply: choices.length
+      ? 'Which dish would you like me to add — ' +
+        new Intl.ListFormat('en-US', { type: 'disjunction' }).format(choices) +
+        '?'
+      : 'Which dish would you like me to add to your bag?',
+    awaitingSelection: true,
+  };
+}
 function respondToBag({
   plan,
   text,
@@ -721,27 +774,59 @@ function respondToBag({
   const cards =
     messages.findLast((m) => m.role === 'assistant' && m.dishIds?.length)
       ?.dishIds || [];
-  const words = norm(text);
+  // Offline fixtures interpret short answers locally. With a configured provider,
+  // finish, decline, continue and clarify are distinct decisions made by DeepSeek.
+  const offline = plan.provider === 'local';
   const askedAnythingElse =
-    lastTurn?.bagAction?.type === 'add' ||
-    /would you like (?:anything|something) else\?$/i.test(lastTurn?.text || '');
+    offline &&
+    (lastTurn?.bagAction?.type === 'add' ||
+      /would you like (?:anything|something) else\?$/i.test(
+        lastTurn?.text || '',
+      ));
   if (
     plan.intent === 'finish' ||
     (plan.intent === 'decline' && askedAnythingElse)
   ) {
     return bagItems.length
       ? {
-          reply: 'You’re all set. Here’s your bag to review when you’re ready.',
+          reply: 'Here’s your bag to review. Confirm when you’re ready.',
           bagAction: { type: 'review' },
         }
       : {
           reply: 'Your bag is empty. I’m here if you’d like to pick something.',
         };
   }
-  if (plan.intent === 'decline')
+  if (plan.intent === 'decline') {
     return {
       reply: 'Of course. Just let me know if you’d like something different.',
     };
+  }
+  if (plan.intent === 'continue')
+    return { reply: 'What else would you like?', awaitingSelection: true };
+  if (plan.intent === 'clarify') return askForDish(cards, menu);
+  if (!offline) {
+    const selection = plan.selection;
+    const dish = modelDish(selection, {
+      menu,
+      text,
+      lastTurn,
+      cards,
+      bagItems,
+    });
+    if (!dish) return askForDish(cards, menu);
+    return validateAdd({
+      dish,
+      quantity: selection.quantity,
+      bagItems,
+      state,
+      context,
+      simplyAccepting:
+        selection.source === 'offer' &&
+        selection.additional !== true &&
+        selection.quantity === 1,
+    });
+  }
+  const words = norm(text);
   if (
     /\b(?:if|unless|without|except|hold|remove|instead of|maybe|might|wouldnt|dont|no|not|allergic|allergy|under|below|at most|less than|up to)\b/.test(
       words,
@@ -818,11 +903,7 @@ function respondToBag({
             containsTerm(lastTurn.text, d.name) &&
             bagItems.some((i) => i.dishId === d.id),
         )?.id;
-    } else if (
-      refersToOffer(text) ||
-      plan.selectionRef === 'offer' ||
-      wantsMore
-    ) {
+    } else if (refersToOffer(text) || wantsMore) {
       if (askedAnythingElse || lastTurn?.bagAction?.type === 'review')
         return { reply: 'What else would you like?', awaitingSelection: true };
       acceptsOffer = true;
@@ -836,50 +917,54 @@ function respondToBag({
     }
   }
   const dish = menu.find((d) => d.id === chosenId);
-  if (!dish) {
-    const choices = cards
-      .map((id) => menu.find((d) => d.id === id)?.name)
-      .filter(Boolean);
-    return {
-      reply: choices.length
-        ? 'Which dish would you like me to add — ' +
-          new Intl.ListFormat('en-US', { type: 'disjunction' }).format(
-            choices,
-          ) +
-          '?'
-        : 'Which dish would you like me to add to your bag?',
-      awaitingSelection: true,
-    };
-  }
+  if (!dish) return askForDish(cards, menu);
+  const quantity = requestedQuantity(text);
+  return validateAdd({
+    dish,
+    quantity,
+    bagItems,
+    state,
+    context,
+    simplyAccepting:
+      acceptsOffer &&
+      !wantsMore &&
+      requestedQuantity(text, null) === null &&
+      quantity === 1,
+  });
+}
+function eligibleForOrder(dish, effective) {
+  return (
+    hardMatch(dish, effective) &&
+    !(last(effective, 'spice')?.value === 'mild' && dish.spice > 1)
+  );
+}
+function validateAdd({
+  dish,
+  quantity,
+  bagItems,
+  state,
+  context,
+  simplyAccepting,
+}) {
   const effective = contextualRules(
     state.preferences,
     state.constraints,
     context,
   ).effective;
-  if (
-    !hardMatch(dish, effective) ||
-    (last(effective, 'spice')?.value === 'mild' && dish.spice > 1)
-  )
+  if (!eligibleForOrder(dish, effective))
     return {
       reply:
         dish.name +
         ' doesn’t fit your current preferences or limits. Would you like another option?',
     };
-  const quantity = requestedQuantity(text);
   const current = bagItems.find((i) => i.dishId === dish.id)?.quantity || 0;
-  if (
-    acceptsOffer &&
-    current &&
-    !wantsMore &&
-    requestedQuantity(text, null) === null &&
-    quantity === 1
-  )
+  if (simplyAccepting && current)
     return {
       reply:
         dish.name + ' is already in your bag. Would you like anything else?',
       awaitingSelection: true,
     };
-  if (!quantity || quantity + current > 20)
+  if (!Number.isInteger(quantity) || quantity < 1 || quantity + current > 20)
     return {
       awaitingSelection: current < 20,
       reply:
@@ -907,6 +992,25 @@ function respondToBag({
     bagAction: { type: 'add', dishId: dish.id, quantity },
   };
 }
+function modelContext(input) {
+  const { messages = [], menu, preferences, constraints, context = {} } = input;
+  const lastTurn = messages.findLast(
+    (m) => m.role === 'assistant' && !m.displayOnly,
+  );
+  const current = contextualRules(preferences, constraints, context).effective;
+  const ranked = recommend(input);
+  return {
+    activeOfferId: focalOffer(lastTurn, menu),
+    displayedDishIds:
+      messages.findLast((m) => m.role === 'assistant' && m.dishIds?.length)
+        ?.dishIds || [],
+    eligibleDishIds: menu
+      .filter((dish) => eligibleForOrder(dish, current))
+      .map((dish) => dish.id),
+    rankedCandidates: ranked.dishIds,
+    tasteMemory: ranked.insights,
+  };
+}
 export async function converse(input) {
   const {
     menu,
@@ -928,8 +1032,15 @@ export async function converse(input) {
     preferences,
     constraints,
     bagItems,
+    ordering: apiKey ? modelContext(input) : undefined,
   });
-  const bagTurn = ['accept', 'decline', 'finish'].includes(plan.intent);
+  const bagTurn = [
+    'accept',
+    'decline',
+    'finish',
+    'continue',
+    'clarify',
+  ].includes(plan.intent);
   const state = updateRules(
     preferences,
     constraints,
@@ -985,11 +1096,9 @@ export async function converse(input) {
       plan.invitation || 'What sounds good for {occasion}?'
     ).replace('{occasion}', occasion);
     reply = daypart.hello + ' ' + question;
-  } else if (plan.intent === 'thanks') {
+  } else if (plan.intent === 'thanks' || plan.intent === 'goodbye') {
     picks = [];
-    reply = /\b(?:bye|goodbye|see you)\b/i.test(text)
-      ? 'Take care!'
-      : 'You’re welcome!';
+    reply = plan.intent === 'goodbye' ? 'Take care!' : 'You’re welcome!';
   } else if (plan.intent === 'memory') {
     picks = [];
     reply = info.insights.length
@@ -1039,6 +1148,22 @@ export async function converse(input) {
       ? 'I’ve shown you the options that fit. Would you like to compare any of them?'
       : 'I couldn’t find a dish that fits all your requests. Is there a different dish or price range you’d like me to check?';
   } else {
+    let introduction;
+    if (
+      plan.provider === 'deepseek' &&
+      ['recommend', 'alternatives'].includes(plan.intent)
+    ) {
+      ({ picks, introduction } = await chooseRecommendation({
+        apiKey,
+        text,
+        messages,
+        context,
+        occasion,
+        plan,
+        picks,
+        info,
+      }));
+    }
     const first = picks[0];
     const { effective } = contextualRules(
       state.preferences,
@@ -1118,6 +1243,16 @@ export async function converse(input) {
     const featured = picks.find((d) =>
       info.reasons[d.id]?.includes('higher-priced option'),
     );
+    if (
+      introduction &&
+      first.slots.includes(context.slot) &&
+      !cap &&
+      !diet &&
+      plan.topic !== 'cheapest' &&
+      !featured
+    ) {
+      reply = introduction + ' ' + first.description;
+    }
     if (!featured || featured.id === first.id) offerDishId = first.id;
     if (featured && featured.id !== first.id)
       reply +=
